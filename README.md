@@ -1,0 +1,214 @@
+# MagnetaRT
+
+Live, prompt-driven music generation in an
+[eacp](https://github.com/eyalamirmusic/eacp) app, with audio out through
+[MakeASound](https://github.com/eyalamirmusic/makeasound). Today the model is
+Google's [Magenta RealTime](https://github.com/magenta/magenta-realtime), run
+through its native C++ library `magentart::core` (MLX on Metal, TFLite and
+SentencePiece for the MusicCoCa style model).
+
+Type a prompt, set the temperature, top-k and guidance, press Play: the model
+generates 48 kHz stereo in 40 ms frames on its own thread, into a lock-free
+ring buffer the audio callback copies out of.
+
+MagnetaRT is an independent project. It is not affiliated with, endorsed by or
+supported by Google. It builds on Google's open-source
+[magenta-realtime](https://github.com/magenta/magenta-realtime): the code there
+is Apache-2.0, and the model weights are CC-BY-4.0 with additional terms in
+the model cards. The weights are not included in this repository; download them
+separately (see [Weights](#weights)) and follow their terms.
+
+### Where it stands
+
+- `mrt2_small` runs on Apple Silicon. Tested on a Mac Studio with the headless
+  `MagnetaRender` tool: about 12 ms mean per 40 ms frame (RTF about 0.3), with
+  0 underruns on quiet runs.
+- Live playback through the `MagnetaPlayer` app (Play) has not been tested yet.
+- macOS on Apple Silicon only, because `magentart::core` is. The library is
+  laid out for a second backend. The plan is to rewrite the models in eacp's GPU
+  DSL and put them behind the same `MRT::Engine` interface, which also makes the
+  project cross-platform.
+
+## Layout
+
+| | |
+| --- | --- |
+| `Lib/MagnetaRT/Core` | Shared types and the library version. Links `eacp-core` |
+| `Lib/MagnetaRT/Engine` | The backend seam: `Engine` (load, start/stop, prompt, sampling, a lock-free `render`), the parameter ranges, `NullEngine`, and the default weights locations |
+| `Lib/MagnetaRT/Magenta` | `MagentaEngine`, a thin layer over `magentart::core::RealtimeRunner`. Apple Silicon only. `magentart::core` is linked PRIVATE, so no MLX header gets past it |
+| `Lib/MagnetaRT/Backends` | `createDefaultEngine()`: the Magenta engine where it was built, the silent one elsewhere |
+| `Lib/MagnetaRT/Audio` | `Player`: the default output through MakeASound at 48 kHz stereo, pulling from an `Engine`, and reporting the rate the device actually runs at |
+| `Apps/Demo/MagnetaPlayer` | The window: model and resources paths, prompt, temperature / top-k / guidance faders, Play/Stop, status |
+| `Apps/Tools/MagnetaRender` | Headless check: loads a model, pulls `render()` at real-time pace for N seconds with no audio device, writes a 48 kHz stereo WAV and prints load time, first-audio time, RTF, underruns, peak and RMS |
+| `Tests` | NanoTest: `CoreTests`, `EngineTests` |
+
+Headers are spelled `<MagnetaRT/...>`, next to eacp's own `<eacp/...>`, and
+everything lives in namespace `MRT`.
+
+## Using the library
+
+```cpp
+#include <MagnetaRT/MagnetaRT.h>
+
+auto engine = MRT::createDefaultEngine();
+auto player = MRT::Player {*engine};
+
+engine->setPrompt("ambient pads with sub bass");
+engine->setSampling({.temperature = 1.3f, .topK = 40, .guidance = 3.f});
+
+if (auto result = engine->load(MRT::getDefaultModelPaths()); !result.ok)
+    std::puts(result.error.c_str());          // blocking: run it off the UI thread
+
+engine->start();                              // engine first...
+player.start();                               // ...then the stream
+// ...
+player.stop();                                // stream first...
+engine->stop();                               // ...then the engine
+```
+
+`Engine::render(left, right, count)` is the only call the audio thread makes. On
+the Magenta backend it is `RealtimeRunner::read_audio_stereo`: two SPSC ring
+buffers, no locks, no allocation. The runner's inference thread fills them at
+25 Hz with 1920-sample frames. Parameter setters can be called from any thread.
+`load`, `start`, `stop` and `unload` belong to the controller thread. Start the
+engine before the stream opens and stop it after the stream closes, because the
+runner resets its buffers on start.
+
+## Building
+
+Requires CMake 3.31+, Ninja, Xcode with the Metal toolchain
+(`xcrun -f metal` must resolve; MLX compiles its kernels into `mlx.metallib`),
+an Apple Silicon Mac, and macOS 14+.
+
+```bash
+cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+
+ctest --test-dir build --output-on-failure
+open build/Apps/Demo/MagnetaPlayer/MagnetaPlayer.app
+```
+
+The first configure is slow and large. It clones TensorFlow (shallow, for
+TFLite), MLX, abseil and SentencePiece. The first build compiles MLX, TFLite
+with XNNPACK, abseil and SentencePiece from source.
+
+| option | default | |
+| --- | --- | --- |
+| `MAGNETA_RT_ENABLE_MAGENTA` | on for Apple Silicon macOS | Fetch magenta-realtime and build the Magenta backend. Forced on anywhere else, it fails the configure with a message saying why |
+| `MAGNETA_RT_ENABLE_APPS` | on when top-level | The `Apps/` tree. The player needs eacp's widget tier and the Magenta backend |
+| `MAGNETA_RT_ENABLE_TESTS` | on when top-level | The `Tests/` tree |
+| `MAGNETA_RT_UNITY_BUILD` | `OFF` | Unity builds of the libraries |
+| `MAGNETA_RT_CI_BUILD` | `OFF` | The unity builds CI uses, here and in eacp, MakeASound and Miro |
+
+On anything other than an Apple Silicon Mac the configure prints a status line
+and builds the platform-independent parts: the engine interface, the null
+engine, the player and the tests. It does not build the app.
+
+### Dependencies
+
+All of them come through CPM in `CMake/`:
+
+- `Findeacp.cmake`: eacp at `develop`, WebView off.
+- `FindMakeASound.cmake`: MakeASound at `develop`.
+- `FindMagentaRT.cmake`: magenta-realtime at tag `v3.0.0` (commit `adac815`).
+  The repo is fetched source-only and `core/` is added on its own. Its top-level
+  CMakeLists cannot be used as a subproject: it forces the deployment target
+  and build type into the cache, runs `npm` for its React UIs as an ALL target,
+  and adds every example host. `core/` declares no dependencies of its own, so
+  this file reproduces upstream's dependency block at the same pins: MLX 0.32.1,
+  abseil `d38452e`, SentencePiece 0.2.0 with upstream's absl symlink patch, and
+  TFLite 2.21.0 with XNNPACK. It also sets `CMAKE_POLICY_VERSION_MINIMUM=3.5`
+  for that subtree, because upstream pins `cmake<3.28` and some of TFLite's
+  dependencies still declare a minimum below what CMake 4 accepts.
+- `FindNanoTest.cmake`: NanoTest at `main`, for the tests.
+
+### Building against local checkouts
+
+The fetch is the default. A local tree is a deliberate override, for when you
+are changing that library alongside a change here:
+
+```bash
+cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release \
+      -DCPM_eacp_SOURCE=$HOME/Code/eacp \
+      -DCPM_MakeASound_SOURCE=$HOME/Code/MakeASound \
+      -DCPM_magenta-realtime_SOURCE=$HOME/Code/magenta-realtime
+```
+
+Use `$HOME`, not `~`. CMake does not expand a tilde, and the shell will not
+expand one inside quotes, so the path silently resolves to nothing. A local tree
+also brings anything uncommitted in it into this build.
+
+## Weights
+
+The weights are not downloaded by the build and not bundled in the app. By
+default the player looks where Magenta RealTime's own tools put them:
+
+```
+$MAGENTA_HOME/magenta-rt-v3/          ($MAGENTA_HOME defaults to ~/Documents/Magenta)
+├── resources/
+│   └── musiccoca/                    MusicCoCa style model (TFLite, ~950 MB)
+│       ├── text_encoder.tflite
+│       ├── pretrained_vector_quantizer.tflite
+│       ├── audio_preprocessor.tflite
+│       ├── music_encoder.tflite
+│       ├── mapper.tflite
+│       └── spm.model
+└── models/
+    └── mrt2_small/                   the small model (~455 MB), real time on any Apple Silicon Mac
+        ├── mrt2_small*.mlxfn
+        └── mrt2_small*_state.safetensors
+```
+
+The simplest way to fetch them is Magenta RealTime's CLI, which writes exactly
+this layout:
+
+```bash
+uv venv --python 3.12 && source .venv/bin/activate
+uv pip install "magenta-rt[mlx]"
+
+mrt models init                 # resources: MusicCoCa (and SpectroStream)
+mrt models download mrt2_small  # the small streaming model, exported as .mlxfn
+```
+
+The exported models and the MusicCoCa assets are also published on Hugging
+Face at [google/magenta-realtime-2](https://huggingface.co/google/magenta-realtime-2).
+Files fetched from there by hand work as long as they end up in the layout
+above, or wherever you point the app.
+
+`mrt2_base` (2.4B) needs a Pro or Max chip to keep up in real time. Point
+`--model` at its folder to try it.
+
+### Running
+
+```bash
+./build/Apps/Demo/MagnetaPlayer/MagnetaPlayer.app/Contents/MacOS/MagnetaPlayer \
+    --model ~/Documents/Magenta/magenta-rt-v3/models/mrt2_small \
+    --resources ~/Documents/Magenta/magenta-rt-v3/resources \
+    --prompt "disco funk" --autoplay
+```
+
+Each argument is optional. If both paths exist, the model loads at startup.
+Otherwise the status line names the missing file: fix the paths in the window
+and press Load. `--model` accepts the `.mlxfn` file itself or the folder that
+holds it.
+
+The status line shows the device's actual sample rate once playing. The model
+renders 48 kHz and nothing resamples it, so if the device opens at another rate
+the line says RATE MISMATCH. In that case, set the output device to 48 kHz in
+Audio MIDI Setup.
+
+To check the model without an audio device, run the headless tool. It accepts
+the same `--model`, `--resources` and `--prompt` arguments, plus `--seconds`
+and `--output` for the WAV it writes:
+
+```bash
+./build/Apps/Tools/MagnetaRender/MagnetaRender \
+    --model ~/Documents/Magenta/magenta-rt-v3/models/mrt2_small \
+    --resources ~/Documents/Magenta/magenta-rt-v3/resources \
+    --prompt "disco funk" --seconds 20 --output render.wav
+```
+
+## License
+
+MagnetaRT is released under the [MIT License](LICENSE). Magenta RealTime and its
+weights are licensed separately by Google, as described above.

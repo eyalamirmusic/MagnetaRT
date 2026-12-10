@@ -22,7 +22,9 @@ separately (see [Weights](#weights)) and follow their terms.
 
 - `mrt2_small` runs on Apple Silicon. Tested on a Mac Studio with the headless
   `MagnetaRender` tool: about 12 ms mean per 40 ms frame (RTF about 0.3), with
-  0 underruns on quiet runs.
+  0-1 underruns per 20 s render even with the machine under heavy unrelated
+  load (one run with 1024-sample blocks had a burst of 5). Not yet measured on
+  an idle machine.
 - Live playback through the `MagnetaPlayer` app (Play) has not been tested yet.
 - macOS on Apple Silicon only, because `magentart::core` is. The library is
   laid out for a second backend. The plan is to rewrite the models in eacp's GPU

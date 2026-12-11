@@ -357,5 +357,11 @@ private:
     std::uint64_t promptRequestDone = 0;
     bool promptInputsChanged = false;
     bool promptQuit = false;
+
+    // A new embedding is in but the style it makes is not yet: the blend is
+    // still being quantised. Its slots read as Encoding meanwhile, as
+    // magentart's quantizer status keeps the prompt "in flight", so a caller
+    // that waits for Ready does not start on the old (or no) style.
+    bool styleStale = false;
 };
 } // namespace MRT::EDSL

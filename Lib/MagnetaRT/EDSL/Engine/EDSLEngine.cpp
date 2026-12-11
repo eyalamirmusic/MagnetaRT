@@ -914,6 +914,7 @@ void EDSLEngine::updatePromptsLocked(bool inputsChanged)
         overrideActive = true;
         style = tokens;
         hasStyle = true;
+        styleStale = false;
 
         for (auto slot = 0; slot < maxPrompts; ++slot)
             slots[(size_t) slot].state = slot == only ? PromptState::Ready : PromptState::None;
@@ -1038,7 +1039,12 @@ PromptState EDSLEngine::getPromptState(int slot) const
         return PromptState::None;
 
     auto lock = std::scoped_lock {settingsLock};
-    return slotHasInput(slot) ? slots[(size_t) slot].state : PromptState::None;
+
+    if (!slotHasInput(slot))
+        return PromptState::None;
+
+    const auto state = slots[(size_t) slot].state;
+    return state == PromptState::Ready && styleStale ? PromptState::Encoding : state;
 }
 
 std::optional<StyleTokens> EDSLEngine::getStyleTokens() const
@@ -1097,7 +1103,10 @@ void EDSLEngine::runPromptEncoder(std::string resources, std::promise<std::strin
         promptInputsChanged = false;
 
         if (overrideActive)
+        {
+            styleStale = false;
             continue;
+        }
 
         auto jobs = std::vector<Job> {};
 
@@ -1171,6 +1180,7 @@ void EDSLEngine::runPromptEncoder(std::string resources, std::promise<std::strin
                 state.embeddedText = job.audio ? std::string {} : job.text;
                 state.embeddedAudio = job.audio ? job.version : 0;
                 state.state = PromptState::Ready;
+                styleStale = true;
             }
             else
             {
@@ -1215,7 +1225,10 @@ void EDSLEngine::runPromptEncoder(std::string resources, std::promise<std::strin
             weightSum += entry.second;
 
         if (active.empty() || weightSum < 0.0001f)
+        {
+            styleStale = false;
             continue; // nothing to blend: the style playing is kept
+        }
 
         float blend[musicCoCaEmbeddingDimension] = {};
 
@@ -1236,13 +1249,17 @@ void EDSLEngine::runPromptEncoder(std::string resources, std::promise<std::strin
         if (!quantised)
         {
             encoderError = encoder.error();
+            styleStale = false;
             continue;
         }
 
+        // Otherwise a newer request is pending and blends again (styleStale
+        // stays set until it does).
         if (promptRequest == request && !overrideActive)
         {
             style = tokens;
             hasStyle = true;
+            styleStale = false;
         }
     }
 }
@@ -1263,6 +1280,7 @@ void EDSLEngine::stopPromptEncoder()
     auto lock = std::scoped_lock {settingsLock};
     promptQuit = false;
     promptRequestSeen = promptRequestDone = promptRequest;
+    styleStale = false;
 }
 
 bool EDSLEngine::arePromptsSettled() const

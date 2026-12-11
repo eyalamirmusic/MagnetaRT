@@ -926,6 +926,73 @@ auto tBlendMatchesMagentart = test("EDSL/Engine/Prompts/blendMatchesMagentart") 
 #endif
 };
 
+// A prompt reads Ready only once its style is the one playing. The slot used
+// to turn Ready when its embedding came in, while the blend was still being
+// quantised: a caller that waited for Ready and started then (MagnetaRender,
+// the player's autoplay) primed its first frames on the old style, or none,
+// and a greedy run then differed from Magenta's for good.
+auto tReadyMeansStyle = test("EDSL/Engine/Prompts/readyMeansStyle") = []
+{
+    if (!hasDevice() || !haveMusicCoCa() || !std::filesystem::exists(findEdslWeights({}))
+        || !std::filesystem::exists(getDefaultReplayCodesPath()))
+    {
+        std::printf("    skipped: needs a GPU, the MusicCoCa assets and the EDSL weights\n");
+        return;
+    }
+
+    auto engine = EDSLEngine {makeOwned<ReplayTokenSource>(getDefaultReplayCodesPath())};
+    auto loadResult = engine.load(getDefaultModelPaths());
+    check(loadResult.ok, loadResult.error);
+    check(engine.canEncodePrompts(), engine.getPromptEncoderError());
+
+    if (!loadResult.ok || !engine.canEncodePrompts())
+        return;
+
+    // New texts every time, so each one is encoded and then quantised.
+    const char* texts[] = {"heavy metal guitar",
+                           "ambient piano",
+                           "funky drums and bass",
+                           "slow blues harmonica",
+                           "chiptune arpeggios",
+                           "orchestral strings swelling",
+                           "reggae organ skank",
+                           "lo-fi hip hop beat"};
+
+    auto early = 0;
+
+    for (const auto* text: texts)
+    {
+        engine.setPrompt(text);
+
+        // Polled as tightly as a caller could: the first moment it is not
+        // Encoding.
+        auto state = PromptState::Encoding;
+        const auto giveUp = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+
+        while ((state = engine.getPromptState()) == PromptState::Encoding
+               && std::chrono::steady_clock::now() < giveUp)
+            std::this_thread::yield();
+
+        check(state == PromptState::Ready, std::string {"\""} + text + "\" is ready");
+        const auto atReady = engine.getStyleTokens();
+
+        check(waitFor([&] { return engine.arePromptsSettled(); }), "the prompts settle");
+        const auto settled = engine.getStyleTokens();
+
+        if (atReady != settled)
+        {
+            ++early;
+            std::printf("    \"%s\": Ready before its style (%s, then %s)\n",
+                        text,
+                        atReady ? describe(*atReady).c_str() : "none",
+                        settled ? describe(*settled).c_str() : "none");
+        }
+    }
+
+    check(early == 0, "Ready only once the style is in");
+    engine.unload();
+};
+
 // ---- Engine context --------------------------------------------------------
 
 // Snapshots: saved, the reset target restarts the same audio every time, a

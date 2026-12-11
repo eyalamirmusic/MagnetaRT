@@ -446,8 +446,79 @@ void EDSLEngine::produceFrame(SpectroStreamDecoder& decoder)
 void EDSLEngine::setPrompt(const std::string& text)
 {
     auto lock = std::scoped_lock {settingsLock};
+    prompts = makeSinglePrompt(text);
+    promptSlot = text.empty() ? -1 : 0;
     prompt = text;
     applyPromptLocked();
+}
+
+// One style at a time: the heaviest active text slot's, encoded only when
+// that text changes.
+void EDSLEngine::choosePromptLocked()
+{
+    auto chosen = -1;
+
+    for (auto slot = 0; slot < maxPrompts; ++slot)
+    {
+        const auto& candidate = prompts[(size_t) slot];
+
+        if (candidate.kind != PromptKind::Text || !candidate.isActive())
+            continue;
+
+        if (chosen < 0 || candidate.weight > prompts[(size_t) chosen].weight)
+            chosen = slot;
+    }
+
+    promptSlot = chosen;
+
+    // As MagentaEngine: with nothing in any slot, the style playing is kept.
+    if (chosen < 0)
+        return;
+
+    if (const auto& text = prompts[(size_t) chosen].text; text != prompt)
+    {
+        prompt = text;
+        applyPromptLocked();
+    }
+}
+
+void EDSLEngine::setPrompts(const Prompts& promptsToUse)
+{
+    auto lock = std::scoped_lock {settingsLock};
+    prompts = promptsToUse;
+
+    for (auto& slot: prompts)
+        slot.weight = promptWeightRange.clamp(slot.weight);
+
+    choosePromptLocked();
+}
+
+Prompts EDSLEngine::getPrompts() const
+{
+    auto lock = std::scoped_lock {settingsLock};
+    return prompts;
+}
+
+void EDSLEngine::setPromptWeights(const PromptWeights& weights)
+{
+    const auto value = clamped(weights);
+
+    auto lock = std::scoped_lock {settingsLock};
+
+    for (auto i = 0u; i < prompts.size(); ++i)
+        prompts[i].weight = value[i];
+
+    choosePromptLocked();
+}
+
+void EDSLEngine::setAudioPrompt(int, const std::string&, const float*, int)
+{
+}
+
+PromptState EDSLEngine::getPromptState(int slot) const
+{
+    auto lock = std::scoped_lock {settingsLock};
+    return slot >= 0 && slot == promptSlot ? promptState : PromptState::None;
 }
 
 void EDSLEngine::applyPromptLocked()
@@ -580,6 +651,96 @@ Sampling EDSLEngine::getSampling() const
 {
     auto lock = std::scoped_lock {settingsLock};
     return sampling;
+}
+
+Capabilities EDSLEngine::getCapabilities() const
+{
+    auto capabilities = Capabilities {};
+
+    capabilities.textPrompts = canEncodePrompts();
+    capabilities.temperature = true;
+    capabilities.topK = true;
+    capabilities.styleGuidance = true;
+    capabilities.noteGuidance = true;
+    capabilities.drumGuidance = true;
+    capabilities.frameMetrics = true;
+
+    return capabilities;
+}
+
+void EDSLEngine::setGeneration(const Generation& generationToUse)
+{
+    auto lock = std::scoped_lock {settingsLock};
+    generation = clamped(generationToUse);
+}
+
+Generation EDSLEngine::getGeneration() const
+{
+    auto lock = std::scoped_lock {settingsLock};
+    return generation;
+}
+
+void EDSLEngine::noteOn(int) noexcept
+{
+}
+
+void EDSLEngine::noteOff(int) noexcept
+{
+}
+
+void EDSLEngine::setPlayback(const Playback& playbackToUse)
+{
+    auto lock = std::scoped_lock {settingsLock};
+    playback = clamped(playbackToUse);
+}
+
+Playback EDSLEngine::getPlayback() const
+{
+    auto lock = std::scoped_lock {settingsLock};
+    auto result = playback;
+    result.bufferSamples = ringSamples;
+    return result;
+}
+
+void EDSLEngine::reset()
+{
+}
+
+void EDSLEngine::resetToFactory()
+{
+}
+
+namespace
+{
+Result notYet(const char* what)
+{
+    return {false, std::string {what} + " is not in the EDSL engine yet"};
+}
+} // namespace
+
+std::optional<ContextSnapshot> EDSLEngine::saveContext()
+{
+    return std::nullopt;
+}
+
+Result EDSLEngine::loadContext(const ContextSnapshot&)
+{
+    return notYet("loading a context");
+}
+
+Result EDSLEngine::prefillSilence(int)
+{
+    return notYet("silent prefill");
+}
+
+Result EDSLEngine::prefillAudio(const float*, int)
+{
+    return notYet("audio prefill");
+}
+
+void EDSLEngine::resetUnderruns()
+{
+    underruns.store(0, std::memory_order_relaxed);
 }
 
 // Lock-free: the ring's two atomics and a copy. Stopped, there is nothing

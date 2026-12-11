@@ -214,3 +214,60 @@ auto tEngineMissingWeights =test("EDSL/Engine/EDSLEngine/reportsMissingWeights")
     float left[16], right[16];
     check(engine.render(left, right, 16) && left[0] == 0.f, "unloaded renders silence");
 };
+
+// What the EDSL engine does not do yet, it says so in its capabilities and
+// refuses or ignores; the multi-slot prompts play the heaviest text slot.
+// Needs neither a GPU nor weights: nothing here loads.
+auto tEngineSurfaceStubs = test("EDSL/Engine/EDSLEngine/surfaceStubs") = []
+{
+    auto engine = makeReplayEngine();
+    const auto capabilities = engine.getCapabilities();
+
+    check(capabilities.temperature && capabilities.topK && capabilities.styleGuidance);
+    check(capabilities.noteGuidance && capabilities.drumGuidance);
+    check(!capabilities.multiplePrompts && !capabilities.audioPrompts);
+    check(!capabilities.midiNotes && !capabilities.volume && !capabilities.contextSnapshots);
+    check(!capabilities.silentPrefill && !capabilities.audioPrefill && !capabilities.reset);
+    check(!capabilities.textPrompts, "no encoder before load");
+
+    auto prompts = Prompts {};
+    prompts[0] = {PromptKind::Text, "musiccoca:1,2,3,4,5,6,7,8,9,10,11,12", 0.2f};
+    prompts[2] = {PromptKind::Text, "musiccoca:12,11,10,9,8,7,6,5,4,3,2,1", 0.9f};
+    engine.setPrompts(prompts);
+
+    check(engine.getPromptState(2) == PromptState::Ready, "the heaviest slot plays");
+    check(engine.getPromptState(0) == PromptState::None);
+    check(engine.getPromptState() == PromptState::Ready);
+    check(engine.getPrompts()[0].weight == 0.2f);
+
+    engine.setPromptWeights({0.9f, 0.f, 0.1f, 0.f, 0.f, 0.f});
+    check(engine.getPromptState(0) == PromptState::Ready, "re-weighting moves it");
+    check(engine.getPromptState(2) == PromptState::None);
+
+    engine.setPrompt("musiccoca:1,1,1,1,1,1,1,1,1,1,1,1");
+    check(engine.getPrompts() == makeSinglePrompt("musiccoca:1,1,1,1,1,1,1,1,1,1,1,1"));
+
+    auto sampling = Sampling {};
+    sampling.noteGuidance = 1.f;
+    sampling.drumGuidance = 2.f;
+    engine.setSampling(sampling);
+    check(engine.getSampling() == sampling);
+
+    auto playback = Playback {};
+    playback.bufferSamples = 8192;
+    engine.setPlayback(playback);
+    check(engine.getPlayback().bufferSamples == EDSLEngine::ringSamples);
+
+    check(!engine.saveContext().has_value());
+    check(!engine.loadContext({1, 2, 3}).ok);
+    check(!engine.prefillSilence().ok);
+    float audio[4] = {};
+    check(!engine.prefillAudio(audio, 2).ok);
+
+    engine.noteOn(60);
+    engine.allNotesOff();
+    engine.reset();
+    engine.resetToFactory();
+    engine.resetUnderruns();
+    check(engine.getMetrics().underruns == 0);
+};

@@ -132,7 +132,7 @@ void MainRoot::wireControls()
 
 void MainRoot::loadFromFields()
 {
-    session.load({modelField.getText(), resourcesField.getText()});
+    session.load({.model = modelField.getText(), .resources = resourcesField.getText()});
     refresh();
 }
 
@@ -144,7 +144,8 @@ void MainRoot::applyPrompt()
 
 void MainRoot::applySampling()
 {
-    auto sampling = MRT::Sampling {};
+    // The fields this window has no fader for keep what the engine has.
+    auto sampling = session.getSampling();
 
     sampling.temperature =
         MRT::temperatureRange.fromNormalised(temperature.slider.getValue());

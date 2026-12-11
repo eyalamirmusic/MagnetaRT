@@ -1,5 +1,7 @@
 #pragma once
 
+#include "LevelMeter.h"
+
 #include <MagnetaRT/Engine/Engine.h>
 #include <MagnetaRT/Core/Common.h>
 
@@ -56,6 +58,11 @@ public:
     // Device events since the last call, for a UI timer.
     Vector<MakeASound::DeviceNotification> drainNotifications() const;
 
+    // What the engine rendered, measured in the callback: peaks since the
+    // last call and a smoothed RMS (see LevelMeter). Any thread, lock-free;
+    // one reader, a UI timer. Silence once the stream stops.
+    StereoLevels readLevels() { return meter.readLevels(); }
+
     MakeASound::DeviceManager& getDeviceManager() { return devices; }
 
 private:
@@ -69,6 +76,8 @@ private:
     std::atomic<int> callbackChannels {0};
     std::atomic<std::uint64_t> blocks {0};
     std::atomic<std::uint64_t> underruns {0};
+
+    LevelMeter meter;
 
     // Where the channel the device does not have is rendered on a mono output,
     // and the whole of it on an output with none: the engine always renders two.

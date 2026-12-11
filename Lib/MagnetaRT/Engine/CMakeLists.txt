@@ -3,6 +3,8 @@ add_library(magneta-engine STATIC)
 target_link_libraries(magneta-engine PUBLIC magneta-core)
 
 target_sources(magneta-engine PRIVATE
+        ContextFiles.cpp
+        Engine.cpp
         ModelFiles.cpp
         NullEngine.cpp
         Parameters.cpp)

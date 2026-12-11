@@ -23,6 +23,12 @@ ModelPaths getDefaultModelPaths();
 // `*.mlxfn` inside it when it is a directory, and empty when there is neither.
 std::string findModelFile(const std::string& path);
 
+// The SpectroStream encoder audio prefill needs (spectrostream_encoder.mlxfn,
+// the one with a fixed 28 s input): paths.prefillEncoder when set, else
+// beside the model, else in resources/spectrostream; empty when there is none.
+inline constexpr auto prefillEncoderName = "spectrostream_encoder.mlxfn";
+std::string findPrefillEncoder(const ModelPaths& paths);
+
 // What is missing for `paths` to load, in words for a status line; empty when
 // both are there. Checks the files, not their contents.
 std::string describeMissingFiles(const ModelPaths& paths);

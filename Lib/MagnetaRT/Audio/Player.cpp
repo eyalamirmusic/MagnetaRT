@@ -33,6 +33,7 @@ MakeASound::Error Player::start()
     blocks = 0;
     underruns = 0;
     callbackSampleRate = 0;
+    meter.clear();
 
     return devices.start(config,
                          [this](MakeASound::AudioCallbackInfo& info) { process(info); });
@@ -41,6 +42,7 @@ MakeASound::Error Player::start()
 void Player::stop()
 {
     devices.stop();
+    meter.clear();
 }
 
 bool Player::isRunning() const
@@ -112,5 +114,8 @@ void Player::renderInto(float* left, float* right, int count) noexcept
 {
     if (!engine.render(left, right, count))
         underruns.fetch_add(1, std::memory_order_relaxed);
+
+    const auto rate = callbackSampleRate.load(std::memory_order_relaxed);
+    meter.process(left, right, count, rate > 0 ? rate : engineSampleRate);
 }
 } // namespace MRT

@@ -4,6 +4,7 @@
 // output device. Everything lives in namespace MRT.
 
 #include "Core/Core.h"
+#include "Engine/ContextFiles.h"
 #include "Engine/Engine.h"
 #include "Engine/ModelFiles.h"
 #include "Engine/NullEngine.h"

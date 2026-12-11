@@ -82,15 +82,51 @@ public:
     void stop() override;
     bool isRunning() const override;
 
+    Capabilities getCapabilities() const override;
+
     void setPrompt(const std::string& text) override;
     PromptState getPromptState() const override;
 
+    // Not yet the full Engine surface (getCapabilities() says what is): one
+    // style at a time. setPrompts() plays the heaviest active text slot
+    // through setPrompt(), and re-weighting can only change which slot that
+    // is; audio prompts are ignored.
+    void setPrompts(const Prompts& prompts) override;
+    Prompts getPrompts() const override;
+    void setPromptWeights(const PromptWeights& weights) override;
+    void setAudioPrompt(int slot,
+                        const std::string& name,
+                        const float* samples,
+                        int count) override;
+    PromptState getPromptState(int slot) const override;
+
+    // All five fields kept; temperature, top-k and the three guidance scales
+    // all reach the Depthformer.
     void setSampling(const Sampling& sampling) override;
     Sampling getSampling() const override;
+
+    // Kept and reported back, not yet applied.
+    void setGeneration(const Generation& generation) override;
+    Generation getGeneration() const override;
+    void noteOn(int note) noexcept override;
+    void noteOff(int note) noexcept override;
+
+    // Kept and reported back (with the ring's fixed size), not yet applied.
+    void setPlayback(const Playback& playback) override;
+    Playback getPlayback() const override;
+
+    // Not yet: reset and resetToFactory do nothing, and the rest report that.
+    void reset() override;
+    void resetToFactory() override;
+    std::optional<ContextSnapshot> saveContext() override;
+    Result loadContext(const ContextSnapshot& snapshot) override;
+    Result prefillSilence(int frames = defaultSilentPrefillFrames) override;
+    Result prefillAudio(const float* interleavedStereo, int frames) override;
 
     bool render(float* left, float* right, int count) noexcept override;
 
     EngineMetrics getMetrics() const override;
+    void resetUnderruns() override;
 
     // How hard the inference thread holds on to the machine. Read by load();
     // set before it. The environment overrides each field, for experiments
@@ -184,9 +220,15 @@ private:
     std::atomic<float> frameMilliseconds {0.f};
     std::atomic<std::uint64_t> underruns {0};
 
+    void choosePromptLocked(); // settingsLock held
+
     mutable std::mutex settingsLock;
     std::string prompt;
+    Prompts prompts;
+    int promptSlot = -1; // the slot `prompt` came from, or -1
     Sampling sampling;
+    Generation generation;
+    Playback playback;
     PromptState promptState = PromptState::None;
     bool hasStyle = false;
     StyleTokens style {};

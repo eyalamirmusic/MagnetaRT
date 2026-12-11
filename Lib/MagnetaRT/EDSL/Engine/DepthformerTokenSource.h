@@ -24,9 +24,9 @@ std::string getDefaultDepthformerWeightsPath();
 //   plays before its first prompt has encoded, and what MagentaEngine plays
 //   with an empty prompt.
 // - Notes and drums: masked (no MIDI; drums not suppressed).
-// - Sampling: temperature and top-k as given (temperature 0 is greedy);
-//   guidance is the MusicCoCa CFG scale, as MagentaEngine maps it, and the
-//   notes and drums scales stay at magentart's defaults, 5 and 1.
+// - Sampling: temperature and top-k as given (temperature 0 is greedy); the
+//   MusicCoCa, notes and drums CFG scales as given, as MagentaEngine passes
+//   them to the runner.
 //
 // Everything GPU-side lives on the Device prepare() is given.
 class DepthformerTokenSource final : public FrameTokenSource
@@ -36,8 +36,6 @@ public:
     static constexpr StyleTokens defaultStyle {
         325, 98, 979, 657, 802, 453, 475, 622, 729, 934, 567, 782};
     static constexpr int maskedStyleLevels = 6;
-    static constexpr float notesGuidance = 5.f;
-    static constexpr float drumsGuidance = 1.f;
 
     // Without a seed, every reset() draws a fresh one, so each start() plays
     // something new; with one, every reset() reuses it (reproducible runs).

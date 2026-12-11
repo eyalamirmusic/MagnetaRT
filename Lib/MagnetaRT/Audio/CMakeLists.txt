@@ -5,6 +5,7 @@ add_library(magneta-audio STATIC)
 target_link_libraries(magneta-audio PUBLIC magneta-engine MakeASound)
 
 target_sources(magneta-audio PRIVATE
+        LevelMeter.cpp
         Player.cpp)
 
 magneta_set_default_target_setting(magneta-audio)

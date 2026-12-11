@@ -31,7 +31,8 @@ constexpr auto usage =
     "usage: MagnetaRender [--model <path>] [--resources <dir>] [--prompt <text>]\n"
     "                     [--seconds <n>] [--output <file.wav>] [--block <n>]\n"
     "                     [--temperature <t>] [--topk <k>] [--guidance <g>]\n"
-    "                     [--engine magenta|edsl|null]\n"
+    "                     [--note-guidance <g>] [--drum-guidance <g>]\n"
+    "                     [--prefill-silence] [--engine magenta|edsl|null]\n"
     "\n"
     "  --engine     which backend: magenta (MLX), edsl (eacp GPU: the\n"
     "               Depthformer LM, or recorded tokens with\n"
@@ -46,6 +47,9 @@ constexpr auto usage =
     "  --seconds    how much audio to render. Default: 20\n"
     "  --output     the WAV to write. Default: test_<prompt>.wav\n"
     "  --block      samples per render() call, like a device block. Default: 512\n"
+    "  --prefill-silence\n"
+    "               fill the model's context with silence after load (the\n"
+    "               MRT2 app's silent prefill), where the engine can.\n"
     "\n"
     "  Pulls at real-time pace and never opens an audio device.\n";
 
@@ -57,6 +61,7 @@ struct Arguments
     double seconds = 20.0;
     int block = 512;
     MRT::Sampling sampling;
+    bool prefillSilence = false;
     std::optional<MRT::EngineKind> engine;
     bool understood = true;
 };
@@ -106,6 +111,12 @@ Arguments parseArguments(int argc, char* argv[])
             arguments.sampling.topK = std::atoi(argv[++i]);
         else if (argument == "--guidance" && hasValue)
             arguments.sampling.guidance = (float) std::atof(argv[++i]);
+        else if (argument == "--note-guidance" && hasValue)
+            arguments.sampling.noteGuidance = (float) std::atof(argv[++i]);
+        else if (argument == "--drum-guidance" && hasValue)
+            arguments.sampling.drumGuidance = (float) std::atof(argv[++i]);
+        else if (argument == "--prefill-silence")
+            arguments.prefillSilence = true;
         else if (argument == "--engine" && hasValue)
         {
             arguments.engine = MRT::parseEngineKind(argv[++i]);
@@ -261,6 +272,19 @@ int run(const Arguments& arguments)
                 describe(promptState),
                 secondsSince(promptStart));
     std::fflush(stdout);
+
+    if (arguments.prefillSilence)
+    {
+        const auto prefillStart = Clock::now();
+        const auto prefill = engine->prefillSilence();
+
+        std::printf("prefill:    %s after %.2f s%s%s\n",
+                    prefill.ok ? "silence" : "failed",
+                    secondsSince(prefillStart),
+                    prefill.ok ? "" : ": ",
+                    prefill.error.c_str());
+        std::fflush(stdout);
+    }
 
     const auto totalSamples =
         (size_t) std::llround(arguments.seconds * MRT::engineSampleRate);

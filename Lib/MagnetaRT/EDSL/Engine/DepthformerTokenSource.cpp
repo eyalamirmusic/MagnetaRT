@@ -87,8 +87,8 @@ bool DepthformerTokenSource::nextFrame(const FrameControls& controls,
     auto conditioning = Depthformer::Conditioning {};
     conditioning.setMusicCoCa(style, maskedStyleLevels);
     conditioning.cfgMusicCoCa = controls.sampling.guidance;
-    conditioning.cfgNotes = notesGuidance;
-    conditioning.cfgDrums = drumsGuidance;
+    conditioning.cfgNotes = controls.sampling.noteGuidance;
+    conditioning.cfgDrums = controls.sampling.drumGuidance;
 
     auto sampling = Depthformer::Sampling {};
     sampling.temperature = controls.sampling.temperature;

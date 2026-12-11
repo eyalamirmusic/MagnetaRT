@@ -68,12 +68,12 @@ separately (see [Weights](#weights)) and follow their terms.
 | | |
 | --- | --- |
 | `Lib/MagnetaRT/Core` | Shared types and the library version. Links `eacp-core` |
-| `Lib/MagnetaRT/Engine` | The backend seam: `Engine` (load, start/stop, prompt, sampling, a lock-free `render`), the parameter ranges, `NullEngine`, and the default weights locations |
+| `Lib/MagnetaRT/Engine` | The backend seam: `Engine` (load, start/stop, six prompts, sampling, generation and playback settings, MIDI notes, context and prefill, `Capabilities`, a lock-free `render`), the parameter ranges, `NullEngine`, the default weights locations and the context slots |
 | `Lib/MagnetaRT/Magenta` | `MagentaEngine`, a thin layer over `magentart::core::RealtimeRunner`. Apple Silicon only. `magentart::core` is linked PRIVATE, so no MLX header gets past it |
 | `Lib/MagnetaRT/EDSL` | `magneta-edsl`: the model kernels in eacp's GPU DSL. `LM/` the Depthformer, `Codec/` the SpectroStream decoder (output gain, clip and optional int16 quantisation fused into its final overlap-add), `Weights/` a zero-copy mmap SafeTensors loader |
 | `Lib/MagnetaRT/EDSL/Engine` | `EDSLEngine` (option `MAGNETA_RT_ENABLE_EDSL_ENGINE`, on): an inference thread that owns its GPU device, runs the LM and decoder per frame into a lock-free ring, and mirrors `RealtimeRunner`'s priming and level. Also `MusicCoCaEncoder` (TFLite) for text prompts, and `ReplayTokenSource`, which replays recorded tokens (`MAGNETA_EDSL_SOURCE=replay`) |
 | `Lib/MagnetaRT/Backends` | `createDefaultEngine()`: the Magenta engine where it was built, the silent one elsewhere, or whatever `MAGNETA_ENGINE=magenta\|edsl\|null` names. `createEngine(EngineKind)` for a specific one |
-| `Lib/MagnetaRT/Audio` | `Player`: the default output through MakeASound at 48 kHz stereo, pulling from an `Engine`, and reporting the rate the device actually runs at |
+| `Lib/MagnetaRT/Audio` | `Player`: the default output through MakeASound at 48 kHz stereo, pulling from an `Engine`, reporting the rate the device actually runs at, and metering L/R peak and RMS (`LevelMeter`) |
 | `Apps/Demo/MagnetaPlayer` | The window: model and resources paths, prompt, temperature / top-k / guidance faders, Play/Stop, status |
 | `Apps/Tools/MagnetaRender` | Headless check: loads a model (`--engine magenta\|edsl\|null`), pulls `render()` at real-time pace for N seconds with no audio device, writes a 48 kHz stereo WAV and prints load time, first-audio time, frame times, RTF, underruns, peak and RMS |
 | `Tools/Reference` | Python (upstream MLX model): exports the EDSL weights and dumps reference activations for the parity tests |
@@ -90,8 +90,11 @@ everything lives in namespace `MRT`.
 auto engine = MRT::createDefaultEngine();
 auto player = MRT::Player {*engine};
 
-engine->setPrompt("ambient pads with sub bass");
-engine->setSampling({.temperature = 1.3f, .topK = 40, .guidance = 3.f});
+auto prompts = MRT::Prompts {};               // six slots, raw weights
+prompts[0] = {MRT::PromptKind::Text, "ambient pads with sub bass", 0.7f};
+prompts[1] = {MRT::PromptKind::Text, "breakbeat drums", 0.3f};
+engine->setPrompts(prompts);                  // or setPrompt("...") for one
+engine->setSampling({.temperature = 1.1f, .topK = 50, .guidance = 1.6f});
 
 if (auto result = engine->load(MRT::getDefaultModelPaths()); !result.ok)
     std::puts(result.error.c_str());          // blocking: run it off the UI thread
@@ -106,10 +109,25 @@ engine->stop();                               // ...then the engine
 `Engine::render(left, right, count)` is the only call the audio thread makes. On
 the Magenta backend it is `RealtimeRunner::read_audio_stereo`: two SPSC ring
 buffers, no locks, no allocation. The runner's inference thread fills them at
-25 Hz with 1920-sample frames. Parameter setters can be called from any thread.
-`load`, `start`, `stop` and `unload` belong to the controller thread. Start the
-engine before the stream opens and stop it after the stream closes, because the
+25 Hz with 1920-sample frames. Parameter setters can be called from any thread,
+and `noteOn` / `noteOff` are lock-free. `load`, `start`, `stop` and `unload`
+belong to the controller thread, as do the blocking context calls (prefill,
+context snapshots, reset to factory) and `setAudioPrompt`. Start the engine
+before the stream opens and stop it after the stream closes, because the
 runner resets its buffers on start.
+
+The interface covers upstream's MRT2 app: six text or audio prompts with raw
+weights and live re-weighting, per-prompt encoding state, temperature, top-k,
+CFG on style, notes and drums, MIDI notes, unmask width, drumless, onset mode,
+seed rotation, volume, mute, MIDI gate, buffer size, reset and reset to factory,
+context snapshots (`ContextFiles.h` keeps them in numbered slots), silent and
+audio prefill, and frame metrics. The defaults and ranges are the MRT2 app's
+(temperature 1.1, top-k 50, CFG 1.6 / 2.4 / 4.0 on 0–5).
+`getCapabilities()` says what a backend actually does, so a UI can grey out
+the rest: the Magenta backend does all of it (the prefills need
+`spectrostream_encoder.mlxfn`, from `mrt models init`); the EDSL backend so
+far does sampling and the three CFG scales, with one text prompt at a time.
+`Player::readLevels()` gives L/R peak and RMS for a meter.
 
 ## Building
 

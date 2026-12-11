@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <system_error>
+#include <vector>
 
 namespace MRT
 {
@@ -42,8 +43,11 @@ ModelPaths getDefaultModelPaths()
 {
     const auto home = fs::path {getMagentaHome()};
 
-    return {(home / "models" / defaultModelName).string(),
-            (home / "resources").string()};
+    auto paths = ModelPaths {};
+    paths.model = (home / "models" / defaultModelName).string();
+    paths.resources = (home / "resources").string();
+
+    return paths;
 }
 
 // An exported model is a file whose name ends in .mlxfn; MLX's exporter has
@@ -65,6 +69,30 @@ std::string findModelFile(const std::string& path)
     for (const auto& entry: fs::directory_iterator {location, error})
         if (isModelFile(entry.path()))
             return entry.path().string();
+
+    return {};
+}
+
+std::string findPrefillEncoder(const ModelPaths& paths)
+{
+    auto error = std::error_code {};
+
+    if (!paths.prefillEncoder.empty())
+        return fs::exists(fs::path {paths.prefillEncoder}, error) ? paths.prefillEncoder
+                                                                  : std::string {};
+
+    auto candidates = std::vector<fs::path> {};
+
+    if (const auto model = findModelFile(paths.model); !model.empty())
+        candidates.push_back(fs::path {model}.parent_path() / prefillEncoderName);
+
+    if (!paths.resources.empty())
+        candidates.push_back(fs::path {paths.resources} / "spectrostream"
+                             / prefillEncoderName);
+
+    for (const auto& candidate: candidates)
+        if (fs::exists(candidate, error))
+            return candidate.string();
 
     return {};
 }

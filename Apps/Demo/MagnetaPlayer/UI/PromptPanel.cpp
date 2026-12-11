@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <filesystem>
 
 namespace MagnetaPlayer
@@ -585,6 +584,19 @@ void PromptPanel::rebuildRows()
 
 void PromptPanel::updateRows()
 {
+    // An engine without multiplePrompts plays only the heaviest active text
+    // slot (the first of equals), as MRT::Capabilities says.
+    auto playing = -1;
+
+    for (auto i = 0u; i < rows.size(); ++i)
+    {
+        const auto& entry = rows[i];
+
+        if (!entry.isAudio && entry.weight > 0.f
+            && (playing < 0 || entry.weight > rows[(size_t) playing].weight))
+            playing = (int) i;
+    }
+
     for (auto i = 0u; i < rows.size(); ++i)
     {
         const auto& entry = rows[i];
@@ -593,8 +605,7 @@ void PromptPanel::updateRows()
                               || state == MRT::PromptState::Encoding;
         const auto failed = state == MRT::PromptState::Failed;
 
-        // An engine with one prompt slot uses the first row only.
-        const auto live = capabilities.multiplePrompts || i == 0;
+        const auto live = capabilities.multiplePrompts || (int) i == playing;
         const auto canEditText = entry.isAudio ? false : capabilities.textPrompts;
 
         auto& view = *rowViews[i];
@@ -662,7 +673,7 @@ void PromptPanel::refresh()
 {
     const auto now = session.getCapabilities();
 
-    if (std::memcmp(&now, &capabilities, sizeof(now)) != 0)
+    if (now != capabilities)
     {
         capabilities = now;
         updateInputBar();

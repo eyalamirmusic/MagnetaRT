@@ -1,5 +1,6 @@
 #include "CodecTestSupport.h"
 
+#include <MagnetaRT/EDSL/Engine/EDSLEngine.h>
 #include <MagnetaRT/Engine/ModelFiles.h>
 
 #include <chrono>
@@ -342,6 +343,77 @@ auto tDecoderReset = test("EDSL/Codec/SpectroStreamDecoder/resetRestarts") = []
         silent = silent && first[i] == 0.f;
 
     check(silent, "the first frame is silent");
+};
+
+// The codec's streaming state reaches back a fixed number of frames (every
+// layer is a finite convolution in time), so a fresh decoder fed the last
+// EDSLEngine::codecHistoryFrames frames of codes is in exactly the state a
+// decoder that played the whole stream is: what the engine's context
+// snapshots rely on. Also prints how far back the state actually reaches.
+auto tDecoderHistoryRestores = test("EDSL/Codec/SpectroStreamDecoder/historyRestoresState") = []
+{
+    auto files = DecoderFiles {};
+
+    if (!hasDevice() || !files.present())
+    {
+        std::printf("    skipped: needs a GPU and %s\n", files.reference.c_str());
+        return;
+    }
+
+    auto weights = SafeTensorsFile {files.weights};
+    auto reference = SafeTensorsFile {files.reference};
+    auto codes = reference.data<std::int32_t>("codec.codes");
+    const auto frames = (int) (codes.size() / 12);
+
+    constexpr auto perFrame = SpectroStreamDecoder::samplesPerFrame
+                              * SpectroStreamDecoder::audioChannels;
+    constexpr auto history = EDSLEngine::codecHistoryFrames;
+    constexpr auto checked = 6;
+    const auto restartAt = std::min(frames - checked, history + 14);
+
+    check(frames >= restartAt + checked, "enough reference frames");
+
+    auto continuous = SpectroStreamDecoder {weights};
+    auto played = std::vector<Vector<float>> {};
+
+    for (auto f = 0; f < restartAt + checked; ++f)
+    {
+        auto audio = sized(perFrame);
+        continuous.decode(codes.subspan((std::size_t) f * 12, 12), spanOf(audio));
+        played.push_back(audio);
+    }
+
+    auto restored = SpectroStreamDecoder {weights};
+
+    auto matchesWith = [&](int warmFrames)
+    {
+        restored.reset();
+        auto scratch = sized(perFrame);
+
+        for (auto f = restartAt - warmFrames; f < restartAt; ++f)
+            restored.decode(codes.subspan((std::size_t) f * 12, 12), spanOf(scratch));
+
+        auto same = true;
+
+        for (auto f = restartAt; f < restartAt + checked; ++f)
+        {
+            auto audio = sized(perFrame);
+            restored.decode(codes.subspan((std::size_t) f * 12, 12), spanOf(audio));
+            same = same && exactlyEqual(audio, played[(size_t) f]);
+        }
+
+        return same;
+    };
+
+    auto reach = -1;
+
+    for (auto warm = 1; warm <= history && reach < 0; ++warm)
+        if (matchesWith(warm))
+            reach = warm;
+
+    std::printf("    the codec's state reaches back %d frames (snapshots keep %d)\n", reach, history);
+    check(reach > 0 && reach <= history, "the history restores the state exactly");
+    check(matchesWith(history), "with the full history too");
 };
 
 void timeDecoder(SpectroStreamDecoder& decoder, std::span<const std::int32_t> codes);

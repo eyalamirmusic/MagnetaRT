@@ -25,6 +25,7 @@ magneta_add_test_executable(EDSLCodecTests
         Codec/ConvTests.cpp
         Codec/DecoderTimingTests.cpp
         Codec/EDSLEngineTests.cpp
+        Codec/EDSLParityTests.cpp
         Codec/ElementwiseTests.cpp
         Codec/InverseStftTests.cpp
         Codec/MusicCoCaTests.cpp

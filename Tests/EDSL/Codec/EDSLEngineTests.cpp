@@ -1,5 +1,6 @@
 #include "CodecTestSupport.h"
 
+#include <MagnetaRT/EDSL/Engine/DepthformerTokenSource.h>
 #include <MagnetaRT/EDSL/Engine/EDSLEngine.h>
 #include <MagnetaRT/EDSL/Engine/MusicCoCaEncoder.h>
 #include <MagnetaRT/EDSL/Engine/ReplayTokenSource.h>
@@ -26,12 +27,12 @@ EDSLEngine makeReplayEngine()
 auto tStereoRing = test("EDSL/Engine/StereoRing/wrapsAndRefuses") = []
 {
     auto ring = StereoRing {};
-    ring.prepare(6);
+    ring.prepare(8);
     check(ring.capacity() == 8);
 
-    float left[8], right[8], interleaved[10];
+    float left[16], right[16], interleaved[16];
 
-    for (auto i = 0; i < 5; ++i)
+    for (auto i = 0; i < 8; ++i)
     {
         interleaved[2 * i] = (float) i;
         interleaved[2 * i + 1] = (float) -i;
@@ -40,11 +41,29 @@ auto tStereoRing = test("EDSL/Engine/StereoRing/wrapsAndRefuses") = []
     check(ring.writeInterleaved(interleaved, 5));
     check(!ring.writeInterleaved(interleaved, 4), "a frame that does not fit is refused whole");
     check(ring.read(left, right, 3) == 3 && left[2] == 2.f && right[2] == -2.f);
-    check(ring.writeInterleaved(interleaved, 5), "wraps around");
-    check(ring.available() == 7);
-    check(ring.read(left, right, 8) == 7);
-    check(left[1] == 4.f && left[2] == 0.f && right[6] == -4.f);
+    check(ring.writeInterleaved(interleaved, 6));
+    check(ring.available() == 8 && ring.freeSpace() == 0);
+    check(ring.read(left, right, 16) == 8);
+    check(left[1] == 4.f && left[2] == 0.f && right[7] == -5.f);
     check(ring.read(left, right, 1) == 0);
+
+    // Round and round the 16-sample allocation.
+    for (auto round = 0; round < 5; ++round)
+    {
+        check(ring.writeInterleaved(interleaved, 7));
+        check(ring.read(left, right, 7) == 7 && left[6] == 6.f);
+    }
+
+    // A smaller capacity: the latency setting.
+    ring.reset();
+    ring.setCapacity(4);
+    check(ring.writeInterleaved(interleaved, 4) && !ring.writeInterleaved(interleaved, 1));
+
+    // discard(): the reader skips what is left, and the room is there at once.
+    ring.discard();
+    check(ring.available() == 0 && ring.freeSpace() == 4);
+    check(ring.writeInterleaved(interleaved + 4, 3));
+    check(ring.read(left, right, 8) == 3 && left[0] == 2.f && left[2] == 4.f);
 };
 
 // The whole engine on the stub source: load, start, pull render() as an audio
@@ -215,37 +234,62 @@ auto tEngineMissingWeights =test("EDSL/Engine/EDSLEngine/reportsMissingWeights")
     check(engine.render(left, right, 16) && left[0] == 0.f, "unloaded renders silence");
 };
 
-// What the EDSL engine does not do yet, it says so in its capabilities and
-// refuses or ignores; the multi-slot prompts play the heaviest text slot.
-// Needs neither a GPU nor weights: nothing here loads.
-auto tEngineSurfaceStubs = test("EDSL/Engine/EDSLEngine/surfaceStubs") = []
+// The surface without a model: what the replay source can do (it has no
+// context and ignores the conditioning), the "musiccoca:" override on one slot
+// and its absence on two, and everything that needs a model refusing. Needs
+// neither a GPU nor weights: nothing here loads.
+auto tEngineSurfaceUnloaded = test("EDSL/Engine/EDSLEngine/surfaceUnloaded") = []
 {
     auto engine = makeReplayEngine();
-    const auto capabilities = engine.getCapabilities();
+    auto capabilities = engine.getCapabilities();
 
+    check(!capabilities.temperature && !capabilities.midiNotes, "replay ignores conditioning");
+    check(!capabilities.contextSnapshots && !capabilities.silentPrefill && !capabilities.seedRotation);
+    check(capabilities.volume && capabilities.midiGate && capabilities.bufferSize && capabilities.reset);
+    check(!capabilities.textPrompts && !capabilities.multiplePrompts, "no encoder before load");
+    check(!capabilities.audioPrefill);
+
+    // The Depthformer conditions and keeps a context (not loaded: no weights
+    // needed to ask).
+    auto lm = EDSLEngine {makeOwned<DepthformerTokenSource>("/nonexistent.safetensors")};
+    capabilities = lm.getCapabilities();
     check(capabilities.temperature && capabilities.topK && capabilities.styleGuidance);
-    check(capabilities.noteGuidance && capabilities.drumGuidance);
-    check(!capabilities.multiplePrompts && !capabilities.audioPrompts);
-    check(!capabilities.midiNotes && !capabilities.volume && !capabilities.contextSnapshots);
-    check(!capabilities.silentPrefill && !capabilities.audioPrefill && !capabilities.reset);
-    check(!capabilities.textPrompts, "no encoder before load");
+    check(capabilities.noteGuidance && capabilities.drumGuidance && capabilities.midiNotes);
+    check(capabilities.unmaskWidth && capabilities.drumless && capabilities.onsetMode);
+    check(capabilities.seedRotation && capabilities.resetToFactory && capabilities.contextSnapshots);
+    check(capabilities.silentPrefill);
 
+    // One override slot: taken at once, whatever its weight.
     auto prompts = Prompts {};
-    prompts[0] = {PromptKind::Text, "musiccoca:1,2,3,4,5,6,7,8,9,10,11,12", 0.2f};
-    prompts[2] = {PromptKind::Text, "musiccoca:12,11,10,9,8,7,6,5,4,3,2,1", 0.9f};
+    prompts[2] = {PromptKind::Text, "musiccoca:12, 11,10,9,8,7,6,5,4,3,2,1", 0.3f};
     engine.setPrompts(prompts);
-
-    check(engine.getPromptState(2) == PromptState::Ready, "the heaviest slot plays");
-    check(engine.getPromptState(0) == PromptState::None);
+    check(engine.getPromptState(2) == PromptState::Ready);
     check(engine.getPromptState() == PromptState::Ready);
-    check(engine.getPrompts()[0].weight == 0.2f);
+    check(engine.getStyleTokens() == StyleTokens {12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1});
 
-    engine.setPromptWeights({0.9f, 0.f, 0.1f, 0.f, 0.f, 0.f});
-    check(engine.getPromptState(0) == PromptState::Ready, "re-weighting moves it");
-    check(engine.getPromptState(2) == PromptState::None);
+    // Two non-empty slots: magentart encodes "musiccoca:..." as text then, and
+    // without an encoder that fails; the style playing is kept.
+    prompts[0] = {PromptKind::Text, "musiccoca:1,2,3,4,5,6,7,8,9,10,11,12", 0.2f};
+    engine.setPrompts(prompts);
+    check(engine.getPromptState(0) == PromptState::Failed);
+    check(engine.getPromptState(1) == PromptState::None);
+    check(engine.getPromptState() == PromptState::Failed);
+    check(engine.getPrompts()[0].weight == 0.2f);
+    check(engine.getStyleTokens() == StyleTokens {12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1});
 
     engine.setPrompt("musiccoca:1,1,1,1,1,1,1,1,1,1,1,1");
     check(engine.getPrompts() == makeSinglePrompt("musiccoca:1,1,1,1,1,1,1,1,1,1,1,1"));
+    check(engine.getStyleTokens() == StyleTokens {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1});
+
+    // An audio slot with no audio is no input; clearing one makes it text.
+    float clip[100] = {};
+    engine.setAudioPrompt(4, "loop.wav", clip, 100);
+    check(engine.getPrompts()[4].kind == PromptKind::Audio);
+    check(engine.getPrompts()[4].text == "loop.wav");
+    check(engine.getPromptState(4) == PromptState::Failed, "no audio encoder before load");
+    engine.clearAudioPrompt(4);
+    check(engine.getPrompts()[4].kind == PromptKind::Text && engine.getPrompts()[4].text.empty());
+    check(engine.getPromptState(4) == PromptState::None);
 
     auto sampling = Sampling {};
     sampling.noteGuidance = 1.f;
@@ -253,10 +297,18 @@ auto tEngineSurfaceStubs = test("EDSL/Engine/EDSLEngine/surfaceStubs") = []
     engine.setSampling(sampling);
     check(engine.getSampling() == sampling);
 
+    auto generation = Generation {};
+    generation.unmaskWidth = 500;
+    generation.seedRotation = 3;
+    engine.setGeneration(generation);
+    check(engine.getGeneration().unmaskWidth == unmaskWidthSolo);
+    check(engine.getGeneration().seedRotation == 3);
+
     auto playback = Playback {};
     playback.bufferSamples = 8192;
+    playback.volumeDecibels = -6.f;
     engine.setPlayback(playback);
-    check(engine.getPlayback().bufferSamples == EDSLEngine::ringSamples);
+    check(engine.getPlayback() == playback);
 
     check(!engine.saveContext().has_value());
     check(!engine.loadContext({1, 2, 3}).ok);
@@ -265,6 +317,7 @@ auto tEngineSurfaceStubs = test("EDSL/Engine/EDSLEngine/surfaceStubs") = []
     check(!engine.prefillAudio(audio, 2).ok);
 
     engine.noteOn(60);
+    engine.noteOn(200);
     engine.allNotesOff();
     engine.reset();
     engine.resetToFactory();

@@ -46,8 +46,22 @@ public:
     const std::string& error() const;
     bool hasMapper() const;
 
+    // Whether audio_preprocessor.tflite and music_encoder.tflite loaded too
+    // (optional: without them only text prompts encode).
+    bool hasAudioEncoder() const;
+
     // Steps 1-3: the prompt's normalized embedding.
     bool embed(const std::string& text, float* embedding);
+
+    // Step 4 alone, for a blend of embeddings: L2-normalize a copy and
+    // quantize it (mlx_engine.cpp quantize_embedding).
+    bool quantize(const float* embedding, StyleTokens& tokens);
+
+    // MusicCoCa's audio tower (mlx_engine.cpp encode_audio_prompt): up to
+    // 10 s of 16 kHz mono, zero-padded or cut to the preprocessor's input,
+    // through audio_preprocessor.tflite and music_encoder.tflite, then
+    // L2-normalized.
+    bool embedAudio(const float* samples, int count, float* embedding);
 
     // All four steps. False (and error() says why) when the encoder is invalid
     // or a model fails to run.

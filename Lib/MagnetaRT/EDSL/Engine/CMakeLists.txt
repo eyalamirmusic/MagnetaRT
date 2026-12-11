@@ -10,6 +10,7 @@ target_sources(magneta-edsl-engine PRIVATE
         DepthformerTokenSource.cpp
         EDSLEngine.cpp
         MusicCoCaEncoder.cpp
+        NoteConditioning.cpp
         ReplayTokenSource.cpp)
 
 # MusicCoCa's text tower runs on TFLite and SentencePiece. For now they are the

@@ -1,5 +1,6 @@
 #include "MusicCoCaEncoder.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstring>
@@ -179,9 +180,10 @@ struct MusicCoCaEncoder::Impl
 {
     std::string error;
     sentencepiece::SentencePieceProcessor tokenizer;
-    Model textEncoder, mapper, quantizer;
+    Model textEncoder, mapper, quantizer, audioPreprocessor, musicEncoder;
     bool valid = false;
     bool mapperLoaded = false;
+    bool audioLoaded = false;
 
     bool fail(const std::string& message)
     {
@@ -209,6 +211,60 @@ struct MusicCoCaEncoder::Impl
         mapperLoaded = std::filesystem::exists(dir / "mapper.tflite")
                        && mapper.load((dir / "mapper.tflite").string());
 
+        // Optional too: the audio tower, for audio prompts.
+        audioLoaded = std::filesystem::exists(dir / "audio_preprocessor.tflite")
+                      && std::filesystem::exists(dir / "music_encoder.tflite")
+                      && audioPreprocessor.load((dir / "audio_preprocessor.tflite").string())
+                      && musicEncoder.load((dir / "music_encoder.tflite").string());
+
+        return true;
+    }
+
+    // mlx_engine.cpp encode_audio_prompt, step for step.
+    bool embedAudio(const float* samples, int count, float* out)
+    {
+        if (!audioLoaded)
+            return fail("no audio encoder (audio_preprocessor.tflite, music_encoder.tflite)");
+
+        if (samples == nullptr || count <= 0)
+            return fail("no audio to encode");
+
+        auto* prepInput = TfLiteInterpreterGetInputTensor(audioPreprocessor.interpreter, 0);
+
+        if (prepInput == nullptr)
+            return fail("the audio preprocessor has no input");
+
+        const auto prepInputBytes = TfLiteTensorByteSize(prepInput);
+        const auto sampleBytes = (size_t) count * sizeof(float);
+        std::memset(TfLiteTensorData(prepInput), 0, prepInputBytes);
+        std::memcpy(TfLiteTensorData(prepInput), samples, std::min(sampleBytes, prepInputBytes));
+
+        if (TfLiteInterpreterInvoke(audioPreprocessor.interpreter) != kTfLiteOk)
+            return fail("the audio preprocessor failed");
+
+        const auto* prepOutput =
+            TfLiteInterpreterGetOutputTensor(audioPreprocessor.interpreter, 0);
+        auto* encoderInput = TfLiteInterpreterGetInputTensor(musicEncoder.interpreter, 0);
+
+        if (prepOutput == nullptr || encoderInput == nullptr)
+            return fail("the music encoder's input is missing");
+
+        const auto encoderInputBytes = TfLiteTensorByteSize(encoderInput);
+        std::memset(TfLiteTensorData(encoderInput), 0, encoderInputBytes);
+        std::memcpy(TfLiteTensorData(encoderInput),
+                    TfLiteTensorData(prepOutput),
+                    std::min(TfLiteTensorByteSize(prepOutput), encoderInputBytes));
+
+        if (TfLiteInterpreterInvoke(musicEncoder.interpreter) != kTfLiteOk)
+            return fail("the music encoder failed");
+
+        const auto* output = TfLiteInterpreterGetOutputTensor(musicEncoder.interpreter, 0);
+
+        if (output == nullptr || TfLiteTensorByteSize(output) != embeddingBytes)
+            return fail("the music encoder's output is not a 768-d embedding");
+
+        std::memcpy(out, TfLiteTensorData(output), embeddingBytes);
+        normalize(out);
         return true;
     }
 
@@ -361,6 +417,21 @@ bool MusicCoCaEncoder::hasMapper() const
     return impl->mapperLoaded;
 }
 
+bool MusicCoCaEncoder::hasAudioEncoder() const
+{
+    return impl->valid && impl->audioLoaded;
+}
+
+bool MusicCoCaEncoder::quantize(const float* embedding, StyleTokens& tokens)
+{
+    return impl->valid && impl->quantize(embedding, tokens);
+}
+
+bool MusicCoCaEncoder::embedAudio(const float* samples, int count, float* embedding)
+{
+    return impl->valid && impl->embedAudio(samples, count, embedding);
+}
+
 #else // !MAGNETA_EDSL_HAS_MUSICCOCA
 
 struct MusicCoCaEncoder::Impl
@@ -391,6 +462,21 @@ bool MusicCoCaEncoder::encode(const std::string&, StyleTokens&)
 }
 
 bool MusicCoCaEncoder::hasMapper() const
+{
+    return false;
+}
+
+bool MusicCoCaEncoder::hasAudioEncoder() const
+{
+    return false;
+}
+
+bool MusicCoCaEncoder::quantize(const float*, StyleTokens&)
+{
+    return false;
+}
+
+bool MusicCoCaEncoder::embedAudio(const float*, int, float*)
 {
     return false;
 }

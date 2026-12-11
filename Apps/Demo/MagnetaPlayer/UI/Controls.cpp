@@ -1,6 +1,7 @@
 #include "Controls.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <numbers>
 #include <sstream>
@@ -992,6 +993,10 @@ constexpr auto dropdownFontSize = 12.f;
 Dropdown::Dropdown(std::string prefixToUse)
     : prefix(std::move(prefixToUse))
 {
+    // MagentaDropdown sets its prefix in capitals (text-transform).
+    for (auto& c: prefix)
+        c = (char) std::toupper((unsigned char) c);
+
     setMouseCursor(eacp::Graphics::MouseCursor::PointingHand);
 }
 

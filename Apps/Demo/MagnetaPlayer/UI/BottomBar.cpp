@@ -2,6 +2,8 @@
 
 #include "Model/QwertyKeyboard.h"
 
+#include <MagnetaRT/Engine/Parameters.h>
+
 #include <algorithm>
 #include <cmath>
 

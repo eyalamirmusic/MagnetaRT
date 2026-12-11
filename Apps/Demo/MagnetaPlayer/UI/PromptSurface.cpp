@@ -1,3 +1,6 @@
+// A port of Magenta RealTime's MRT2 PromptSurface, Copyright Google LLC,
+// Apache License 2.0. See ../NOTICE.
+
 #include "PromptSurface.h"
 
 #include <algorithm>
@@ -465,10 +468,31 @@ void PromptSurface::paint(UI::Graphics& g)
         g.setColour(UI::Color {0.f, 0.f, 0.f, 0.5f});
         g.fillRoundedRect(box, 11.f);
 
-        auto scope = UI::Graphics::ScopedState {g};
-        g.reduceClipRegion(box.inset(12.f, 0.f));
+        // text-overflow: ellipsis.
+        auto text = labelText(nodes[(size_t) i]);
+        const auto room = box.w - 24.f;
+
+        if (g.measureText(text) > room + 0.5f)
+        {
+            const auto ellipsis = std::string {"\xE2\x80\xA6"};
+
+            while (!text.empty() && g.measureText(text + ellipsis) > room)
+            {
+                text.pop_back();
+
+                // Never leave half a UTF-8 sequence behind.
+                while (!text.empty() && ((unsigned char) text.back() & 0xC0) == 0x80)
+                    text.pop_back();
+
+                if (!text.empty() && ((unsigned char) text.back() & 0xC0) == 0xC0)
+                    text.pop_back();
+            }
+
+            text += ellipsis;
+        }
+
         g.setColour(UI::Color::white());
-        g.drawText(labelText(nodes[(size_t) i]), box.inset(12.f, 0.f));
+        g.drawText(text, box.inset(12.f, 0.f));
     }
 }
 } // namespace MagnetaPlayer

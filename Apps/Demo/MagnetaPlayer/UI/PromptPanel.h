@@ -97,6 +97,9 @@ public:
 
     void setPlaying(bool isPlaying) { surface.setPlaying(isPlaying); }
 
+    // The "Surface" tab, as if clicked.
+    void showSurfaceView() { showSurface(true); }
+
     // Whether a text field in the panel has the keyboard, so the computer
     // keyboard leaves the piano alone.
     bool isTyping() const;

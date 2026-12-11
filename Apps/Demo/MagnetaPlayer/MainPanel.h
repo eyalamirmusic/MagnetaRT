@@ -29,6 +29,9 @@ public:
     // Puts the controls where the engine is (after a load).
     void showEngineState();
 
+    // Switches the prompt panel to the 2D surface, where the engine allows it.
+    void showSurface() { prompts.showSurfaceView(); }
+
     void paint(UI::Graphics& g) override;
     void resized() override;
     bool keyDown(const UI::KeyEvent& event) override;
@@ -71,6 +74,7 @@ public:
 
     void refresh() { root.refresh(); }
     void showEngineState() { root.showEngineState(); }
+    void showSurface() { root.showSurface(); }
 
 private:
     MainRoot root;

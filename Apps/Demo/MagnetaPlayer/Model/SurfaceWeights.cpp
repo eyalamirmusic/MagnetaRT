@@ -1,3 +1,6 @@
+// Ported from Magenta RealTime's MRT2 app (PromptSurface's weighting),
+// Copyright Google LLC, Apache License 2.0. See ../NOTICE.
+
 #include "SurfaceWeights.h"
 
 #include <array>

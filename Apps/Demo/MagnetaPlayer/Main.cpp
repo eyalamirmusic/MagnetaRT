@@ -29,6 +29,9 @@ constexpr auto usage =
     "  --resources  the folder holding musiccoca/. Default:\n"
     "               $MAGENTA_HOME/magenta-rt-v3/resources\n"
     "  --autoplay   start playing as soon as the model is loaded.\n"
+    "  --surface    open on the 2D prompt surface instead of the list.\n"
+    "  --screenshot <png>\n"
+    "               render the window to <png> once it has settled, then quit.\n"
     "\n"
     "  $MAGENTA_HOME defaults to ~/Documents/Magenta, where Magenta RealTime's\n"
     "  `mrt models init` and `mrt models download` put the weights. When both\n"
@@ -44,6 +47,8 @@ struct Arguments
 {
     MRT::ModelPaths paths = MRT::getDefaultModelPaths();
     bool autoplay = false;
+    bool surface = false;
+    std::string screenshot;
     bool understood = true;
 };
 
@@ -62,6 +67,10 @@ Arguments parseArguments(int argc, char* argv[])
             arguments.paths.resources = argv[++i];
         else if (argument == "--autoplay")
             arguments.autoplay = true;
+        else if (argument == "--surface")
+            arguments.surface = true;
+        else if (argument == "--screenshot" && hasValue)
+            arguments.screenshot = argv[++i];
         else if (argument.starts_with("-psn_"))
             continue; // what Finder hands an app it launches
         else
@@ -103,6 +112,34 @@ struct App
         // doing. A machine without the weights gets the window and a status
         // line, not a load that fails.
         eacp::Threads::callAsync([this] { loadAtStartup(); });
+
+        if (arguments.surface)
+            panel.showSurface();
+    }
+
+    // For --screenshot: once nothing is loading and a few seconds have
+    // passed (the meters and animations settle), render and quit.
+    void takeScreenshotWhenSettled()
+    {
+        if (arguments.screenshot.empty())
+            return;
+
+        // With --autoplay, the clock starts once the music does.
+        const auto waiting = session.getState() == ModelState::Loading
+                             || (arguments.autoplay && session.hasModel()
+                                 && !session.isPlaying());
+
+        ticksWaited = waiting ? 0 : ticksWaited + 1;
+
+        if (ticksWaited < 3 * ticksPerSecond)
+            return;
+
+        const auto image = panel.renderToImage(2.f);
+        image.save(arguments.screenshot);
+        std::printf("wrote %s\n", arguments.screenshot.c_str());
+        std::fflush(stdout);
+        arguments.screenshot.clear();
+        eacp::Apps::quit(0);
     }
 
     void loadAtStartup()
@@ -130,7 +167,10 @@ struct App
     {
         session.tick();
         panel.refresh();
+        takeScreenshotWhenSettled();
     }
+
+    int ticksWaited = 0;
 
     Session session {arguments.paths};
 

@@ -1,3 +1,6 @@
+// The key map is Magenta RealTime's MRT2 app's (useKeyboardMidi),
+// Copyright Google LLC, Apache License 2.0. See ../NOTICE.
+
 #include "QwertyKeyboard.h"
 
 #include <eacp/Graphics/Graphics/Keyboard.h>

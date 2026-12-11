@@ -474,6 +474,11 @@ std::string MainRoot::statusLine() const
     else if (session.getState() == ModelState::Unloaded && text.empty())
         text = "Choose a model to start";
 
+    // The model renders 48 kHz and nothing resamples it.
+    if (const auto stream = session.getStreamStatus(); stream.running && !stream.rateMatches)
+        text = "The output device runs at " + std::to_string(stream.sampleRate)
+               + " Hz: set it to 48 kHz in Audio MIDI Setup";
+
     return text;
 }
 
@@ -493,7 +498,7 @@ void MainRoot::paint(UI::Graphics& g)
     g.setFont(Style::font(11.f, 500, 0.3f));
     g.setColour(session.getState() == ModelState::Failed ? Style::warning
                                                          : UI::Color::white(0.45f));
-    g.drawText(text, area, UI::Justification::CentredRight);
+    g.drawText(text, area, UI::Justification::Right);
 }
 
 void MainRoot::resized()

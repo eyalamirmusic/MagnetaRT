@@ -261,7 +261,8 @@ void PromptRow::resized()
     const auto box = boxArea();
     close.setBounds({box.right() - 4.f - 32.f, box.center().y - 16.f, 32.f, 32.f});
 
-    const auto textX = isAudio ? 16.f + 18.f + 8.f : 16.f;
+    // TextEditor insets its text by 6 points; upstream's starts 16 in.
+    const auto textX = 16.f - 6.f;
     field.setBounds({textX, 0.f, box.right() - 36.f - textX, box.h});
     audioIcon.set(Icon::AudioFile, {16.f, box.center().y - 9.f, 18.f, 18.f});
 
@@ -801,18 +802,17 @@ void PromptPanel::resized()
     modelSelector.setBounds({area.w - sidePadding - 215.f, headerTop, 215.f, headerHeight});
     area.removeFromTop(headerTop + headerHeight);
 
-    // Prompt Strength at the bottom: padding 10 16 0, 10 under it.
-    area.removeFromBottom(10.f);
-    strength.setBounds(area.removeFromBottom(strengthHeight).inset(sidePadding, 0.f));
-    area.removeFromBottom(4.f);
-
-    // The new-prompt bar: padding 10 16.
+    // The new-prompt bar at the bottom (padding 10 16), Prompt Strength over
+    // it (padding 10 16 0).
     auto bar = area.removeFromBottom(inputHeight + 20.f).inset(sidePadding, 10.f);
+    strength.setBounds(area.removeFromBottom(strengthHeight).inset(sidePadding, 0.f));
+    area.removeFromBottom(10.f);
+
     add.setBounds({bar.right() - 36.f, bar.center().y - 18.f, 36.f, 36.f});
     const auto wrapperRight = bar.right() - 36.f - 10.f;
     upload.setBounds({wrapperRight - 4.f - 36.f, bar.center().y - 18.f, 36.f, 36.f});
     dice.setBounds({wrapperRight - 4.f - 72.f, bar.center().y - 18.f, 36.f, 36.f});
-    input.setBounds({bar.x + 16.f, bar.y, dice.getBounds().x - bar.x - 20.f, bar.h});
+    input.setBounds({bar.x + 10.f, bar.y, dice.getBounds().x - bar.x - 14.f, bar.h});
 
     // The list or the surface.
     viewport.setBounds(area);

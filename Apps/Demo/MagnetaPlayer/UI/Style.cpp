@@ -33,7 +33,10 @@ UI::Font font(float pointSize, int weight, float letterSpacing)
     auto result = UI::Font {};
     result.family = UI::defaultUIFontFamily();
     result.pointSize = pointSize;
-    result.weight = weight;
+    // Weights are upstream's CSS ones, for Google Sans. The system face runs
+    // heavier at the same number, so medium text is set a step lighter to
+    // keep the page's grey-on-grey balance.
+    result.weight = weight == 500 ? 400 : weight;
     result.letterSpacing = letterSpacing;
     return result;
 }

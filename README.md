@@ -93,6 +93,13 @@ separately (see [Weights](#weights)) and follow their terms.
         a 12 s prefill is about 0.5 s against magentart's 2.1 s.
   - Sampled output (temperature > 0) is not bit-comparable: the EDSL engine
     draws its Gumbel noise on the host, magentart through MLX's generator.
+  - Compare only renders that report 0 underruns. magentart keeps left and
+    right in two rings, written and read one after the other, so an underrun
+    that lands between its two writes zero-pads the right channel only and
+    drops that channel's next frame: from then on the right channel runs up
+    to a frame (1792 samples, seen on the MacBook Pro) ahead of the left,
+    and the comparison fails from there although the tokens still agree.
+    The EDSL engine's ring is interleaved and cannot split.
   - Speed (`MagnetaRender`, 20 s, Mac Studio). One GPU decode is about 2.6 ms
     and one LM step about 2.2–2.5 ms back to back. Paced at 40 ms, a frame
     takes 11–15 ms mean (max 15–25 ms), because the GPU clocks down between

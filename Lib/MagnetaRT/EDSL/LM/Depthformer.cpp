@@ -18,6 +18,7 @@
 #include <cstring>
 #include <map>
 #include <random>
+#include <sstream>
 #include <string>
 
 namespace MRT::EDSL
@@ -806,27 +807,7 @@ struct Depthformer::State
                       std::span<const std::int32_t> forcedIds,
                       bool& forcing)
     {
-        // The encoder's gather rows: MuLan level l's id + l * 1031, then each
-        // regular channel's id + its table offset.
-        auto ids = encoderIds(conditioning);
-        std::uint32_t rows[encoderChannels];
-        static constexpr int vocabs[4] = {9, 47, 47, 15};
-
-        for (auto l = 0; l < mulanLevels; ++l)
-            rows[l] = (std::uint32_t) (std::clamp(ids[l], 0, mulanVocabPerLevel - 1)
-                                       + l * mulanVocabPerLevel);
-
-        auto offset = 0;
-
-        for (auto c = 0; c < regularChannels; ++c)
-        {
-            auto vocab = c < 128 ? 11 : vocabs[c - 128];
-            rows[mulanLevels + c] =
-                (std::uint32_t) (std::clamp(ids[mulanLevels + c], 0, vocab - 1) + offset);
-            offset += vocab;
-        }
-
-        encoderRows->update(rows, sizeof(rows));
+        uploadEncoderRows(conditioning);
 
         forcing = false;
 
@@ -859,6 +840,201 @@ struct Depthformer::State
 
             noise->update(noiseValues.data(), (std::int64_t) noiseValues.size() * floatBytes);
         }
+    }
+
+    void setPreviousCodes(std::span<const std::int32_t> codes)
+    {
+        std::uint32_t ids[levels];
+
+        for (auto l = 0; l < levels; ++l)
+        {
+            auto code = l < (int) codes.size() ? codes[(std::size_t) l] : 0;
+            ids[l] = (std::uint32_t) (reservedTokens + l * codebookSize
+                                      + std::clamp(code, 0, codebookSize - 1));
+        }
+
+        tokens->update(ids, sizeof(ids));
+    }
+
+    void advance(const Conditioning& conditioning, std::span<const std::int32_t> codes)
+    {
+#if defined(__APPLE__)
+        auto pool = eacp::ObjC::AutoReleasePool {};
+#endif
+
+        uploadEncoderRows(conditioning);
+        setPreviousCodes(codes);
+
+        dispatches = 0;
+        auto commands = device.makeCommandBuffer();
+
+        {
+            auto pass = commands.beginCompute("depthformer-advance");
+            recordEncoder(pass);
+            recordTemporal(pass);
+        }
+
+        commands.commit();
+        ++steps;
+    }
+
+    // ---- state as bytes ----
+
+    static constexpr std::uint32_t stateMagic = 0x4d445346u; // "FSDM"
+    static constexpr std::uint32_t stateVersion = 1;
+    static constexpr std::int64_t ringFloats = (std::int64_t) ringSlots * temporalDim;
+
+    template <typename T>
+    static void put(std::vector<std::uint8_t>& out, const T& value)
+    {
+        const auto* bytes = reinterpret_cast<const std::uint8_t*>(&value);
+        out.insert(out.end(), bytes, bytes + sizeof(T));
+    }
+
+    std::vector<std::uint8_t> saveState() const
+    {
+        auto out = std::vector<std::uint8_t> {};
+        auto rngText = std::ostringstream {};
+        rngText << random;
+        const auto rng = rngText.str();
+
+        out.reserve(64 + rng.size() + (size_t) (temporalLayers * 4 * ringFloats * floatBytes));
+        put(out, stateMagic);
+        put(out, stateVersion);
+        put(out, (std::int32_t) steps);
+
+        std::uint32_t ids[levels];
+        tokens->read(ids, sizeof(ids));
+
+        for (auto id: ids)
+            put(out, id);
+
+        put(out, (std::uint32_t) rng.size());
+        out.insert(out.end(), rng.begin(), rng.end());
+
+        const auto ringBytes = ringFloats * floatBytes;
+
+        for (const auto& layer: temporal)
+        {
+            for (const auto* ring: {layer.selfKeys.get(),
+                                    layer.selfValues.get(),
+                                    layer.crossKeys.get(),
+                                    layer.crossValues.get()})
+            {
+                const auto at = out.size();
+                out.resize(at + (size_t) ringBytes);
+                ring->read(out.data() + at, ringBytes);
+            }
+        }
+
+        return out;
+    }
+
+    bool loadState(std::span<const std::uint8_t> bytes, std::string& error)
+    {
+        auto at = std::size_t {0};
+
+        auto take = [&](void* to, std::size_t count)
+        {
+            if (at + count > bytes.size())
+                return false;
+
+            std::memcpy(to, bytes.data() + at, count);
+            at += count;
+            return true;
+        };
+
+        auto magic = std::uint32_t {};
+        auto version = std::uint32_t {};
+        auto savedSteps = std::int32_t {};
+        std::uint32_t ids[levels];
+        auto rngSize = std::uint32_t {};
+
+        if (!take(&magic, 4) || !take(&version, 4) || magic != stateMagic
+            || version != stateVersion)
+        {
+            error = "not a Depthformer state";
+            return false;
+        }
+
+        if (!take(&savedSteps, 4) || !take(ids, sizeof(ids)) || !take(&rngSize, 4)
+            || savedSteps < 0 || at + rngSize > bytes.size())
+        {
+            error = "the Depthformer state is cut short";
+            return false;
+        }
+
+        auto rngText = std::string(reinterpret_cast<const char*>(bytes.data() + at), rngSize);
+        at += rngSize;
+
+        const auto ringBytes = (std::size_t) (ringFloats * floatBytes);
+
+        if (bytes.size() - at != ringBytes * temporalLayers * 4)
+        {
+            error = "the Depthformer state has the wrong size for mrt2_small";
+            return false;
+        }
+
+        for (auto id: ids)
+        {
+            if (id >= (std::uint32_t) vocabSize)
+            {
+                error = "the Depthformer state holds an invalid token";
+                return false;
+            }
+        }
+
+        auto restored = std::mt19937_64 {};
+        auto stream = std::istringstream {rngText};
+        stream >> restored;
+
+        if (stream.fail())
+        {
+            error = "the Depthformer state's random generator does not parse";
+            return false;
+        }
+
+        for (auto& layer: temporal)
+        {
+            for (auto* ring: {layer.selfKeys.get(),
+                              layer.selfValues.get(),
+                              layer.crossKeys.get(),
+                              layer.crossValues.get()})
+            {
+                ring->update(bytes.data() + at, (std::int64_t) ringBytes);
+                at += ringBytes;
+            }
+        }
+
+        tokens->update(ids, sizeof(ids));
+        steps = savedSteps;
+        random = restored;
+        return true;
+    }
+
+    void uploadEncoderRows(const Conditioning& conditioning)
+    {
+        // The encoder's gather rows: MuLan level l's id + l * 1031, then each
+        // regular channel's id + its table offset.
+        auto ids = encoderIds(conditioning);
+        std::uint32_t rows[encoderChannels];
+        static constexpr int vocabs[4] = {9, 47, 47, 15};
+
+        for (auto l = 0; l < mulanLevels; ++l)
+            rows[l] = (std::uint32_t) (std::clamp(ids[l], 0, mulanVocabPerLevel - 1)
+                                       + l * mulanVocabPerLevel);
+
+        auto offset = 0;
+
+        for (auto c = 0; c < regularChannels; ++c)
+        {
+            auto vocab = c < 128 ? 11 : vocabs[c - 128];
+            rows[mulanLevels + c] =
+                (std::uint32_t) (std::clamp(ids[mulanLevels + c], 0, vocab - 1) + offset);
+            offset += vocab;
+        }
+
+        encoderRows->update(rows, sizeof(rows));
     }
 
     void step(const Conditioning& conditioning,
@@ -1019,6 +1195,31 @@ void Depthformer::step(const Conditioning& conditioning,
 int Depthformer::stepCount() const
 {
     return state->steps;
+}
+
+void Depthformer::setPreviousCodes(std::span<const std::int32_t> codes)
+{
+    state->setPreviousCodes(codes);
+}
+
+void Depthformer::advance(const Conditioning& conditioning, std::span<const std::int32_t> codes)
+{
+    state->advance(conditioning, codes);
+}
+
+std::vector<std::uint8_t> Depthformer::saveState() const
+{
+    return state->saveState();
+}
+
+bool Depthformer::loadState(std::span<const std::uint8_t> bytes, std::string& error)
+{
+    return state->loadState(bytes, error);
+}
+
+void Depthformer::reseed(std::uint64_t seed)
+{
+    state->random.seed(seed);
 }
 
 void Depthformer::setCapture(bool shouldCapture)

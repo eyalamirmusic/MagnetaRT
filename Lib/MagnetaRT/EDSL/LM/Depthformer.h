@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <string>
+#include <vector>
 
 namespace MRT::EDSL
 {
@@ -123,6 +125,31 @@ public:
               std::span<const std::int32_t> forced = {});
 
     int stepCount() const;
+
+    // ---- Context ----------------------------------------------------------
+
+    // The previous frame becomes these 12 codes (0..1023, level order): the
+    // next step() or advance() embeds them as its temporal input. What
+    // magentart's prefill writes into the graph's previous_frame slot.
+    void setPreviousCodes(std::span<const std::int32_t> codes);
+
+    // One teacher-forced frame: `codes` become the previous frame, and the
+    // encoder and the temporal stack run on them under `conditioning`, so
+    // every layer's KV rings take the frame as step() would; the step count
+    // goes up by one. The depth loop is skipped: it has no state across
+    // frames, and magentart's prefill forces its output anyway. N-1 of these
+    // and a setPreviousCodes() are magentart's prefill_with_token_array.
+    void advance(const Conditioning& conditioning, std::span<const std::int32_t> codes);
+
+    // The whole state as bytes: the step count, the previous frame, every
+    // temporal layer's self- and cross-attention KV rings, and the noise
+    // generator. loadState() takes back what saveState() gave (false, with
+    // the reason, for anything else).
+    std::vector<std::uint8_t> saveState() const;
+    bool loadState(std::span<const std::uint8_t> bytes, std::string& error);
+
+    // Reseeds the noise generator only.
+    void reseed(std::uint64_t seed);
 
     // Debug taps. When on, step() also snapshots the residual stream after
     // every temporal layer and after each of layer 0's sublayers (a few

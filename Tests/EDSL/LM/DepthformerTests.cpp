@@ -543,6 +543,135 @@ auto tSampledSmoke = test("EDSL/LM/Depthformer/sampledSmoke") = []
     check(again[0] == forced[0] && again[5] == forced[5], "forced levels");
 };
 
+// saveState() / loadState(): past the KV rings' wrap, sampled (so the noise
+// generator is in the state too), the frames after a load are the frames
+// after the save, in the same model and in a second one.
+auto tStateRoundTrip = test("EDSL/LM/Depthformer/stateRoundTrip") = []
+{
+    auto files = LMFiles {};
+
+    if (!hasDevice() || !files.weightsPresent())
+    {
+        std::printf("    skipped: needs a GPU and %s\n", files.weights.c_str());
+        return;
+    }
+
+    auto weights = SafeTensorsFile {files.weights};
+    auto model = Depthformer {weights};
+    auto conditioning = Depthformer::Conditioning {};
+    int raw[12] = {679, 132, 480, 389, 160, 1010, 254, 533, 156, 85, 874, 981};
+    conditioning.setMusicCoCa(raw, 6);
+    const auto sampling = Depthformer::Sampling {.temperature = 1.1f, .topK = 50};
+
+    auto run = [&](Depthformer& m, int frames)
+    {
+        auto all = std::vector<std::int32_t> {};
+
+        for (auto f = 0; f < frames; ++f)
+        {
+            std::int32_t unique[12];
+            m.step(conditioning, sampling, unique);
+            all.insert(all.end(), unique, unique + 12);
+        }
+
+        return all;
+    };
+
+    model.reset(5);
+    run(model, 50);
+    const auto saved = model.saveState();
+    check(model.stepCount() == 50);
+    std::printf("    a state is %zu bytes\n", saved.size());
+
+    const auto after = run(model, 12);
+
+    auto error = std::string {};
+    check(model.loadState(saved, error), error);
+    check(model.stepCount() == 50);
+    check(run(model, 12) == after, "the same model continues alike");
+
+    auto other = Depthformer {weights};
+    check(other.loadState(saved, error), error);
+    check(run(other, 12) == after, "a second model continues alike");
+
+    auto truncated = saved;
+    truncated.resize(saved.size() / 2);
+    check(!other.loadState(truncated, error) && !error.empty(), "a cut state is refused");
+    check(!other.loadState(std::vector<std::uint8_t>(64, 0), error), "garbage is refused");
+};
+
+// advance() is a forced step without the depth loop: N-1 advances and
+// setPreviousCodes() leave the model where forced step()s through the same
+// codes do, so the free-running frames after them are identical.
+auto tAdvanceMatchesForcedSteps = test("EDSL/LM/Depthformer/advanceMatchesForcedSteps") = []
+{
+    auto files = LMFiles {};
+
+    if (!hasDevice() || !files.weightsPresent())
+    {
+        std::printf("    skipped: needs a GPU and %s\n", files.weights.c_str());
+        return;
+    }
+
+    auto weights = SafeTensorsFile {files.weights};
+    auto prefilled = Depthformer {weights};
+    auto forcedModel = Depthformer {weights};
+    auto conditioning = Depthformer::Conditioning {}; // all masked, as a prefill
+    const auto greedy = Depthformer::Sampling {.temperature = 0.f, .topK = 1};
+
+    // Codes to force: what the model itself plays from a style, 60 frames
+    // (past the ring wrap).
+    auto styled = Depthformer::Conditioning {};
+    int raw[12] = {679, 132, 480, 389, 160, 1010, 254, 533, 156, 85, 874, 981};
+    styled.setMusicCoCa(raw, 6);
+    constexpr auto frames = 60;
+    auto codes = std::vector<std::int32_t>((size_t) frames * 12);
+    prefilled.reset();
+
+    for (auto f = 0; f < frames; ++f)
+    {
+        std::int32_t unique[12];
+        prefilled.step(styled, greedy, unique, std::span {codes}.subspan((size_t) f * 12, 12));
+    }
+
+    auto span = std::span<const std::int32_t> {codes};
+
+    prefilled.reset();
+
+    for (auto f = 0; f + 1 < frames; ++f)
+        prefilled.advance(conditioning, span.subspan((size_t) f * 12, 12));
+
+    prefilled.setPreviousCodes(span.subspan((size_t) (frames - 1) * 12, 12));
+
+    forcedModel.reset();
+    forcedModel.setPreviousCodes(span.subspan(0, 12));
+
+    for (auto f = 1; f < frames; ++f)
+    {
+        std::int32_t forced[12], unique[12];
+
+        for (auto l = 0; l < 12; ++l)
+            forced[l] = 6 + l * 1024 + codes[(size_t) f * 12 + (size_t) l];
+
+        forcedModel.step(conditioning, greedy, unique, {}, forced);
+    }
+
+    check(prefilled.stepCount() == forcedModel.stepCount());
+
+    auto same = 0;
+
+    for (auto f = 0; f < 20; ++f)
+    {
+        std::int32_t a[12], b[12];
+        prefilled.step(styled, greedy, a);
+        forcedModel.step(styled, greedy, b);
+        same += std::equal(a, a + 12, b) ? 1 : 0;
+    }
+
+    std::printf("    %d of 20 frames after a 60-frame prefill agree\n", same);
+    check(same == 20);
+};
+
 // Per-frame cost: wall (encode + commit + wait + readback), the command
 // buffer's GPU time, and with three timed passes the encoder / temporal /
 // depth split. Greedy and sampled (top_k 40).

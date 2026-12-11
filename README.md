@@ -7,7 +7,7 @@ Google's [Magenta RealTime](https://github.com/magenta/magenta-realtime), run
 through its native C++ library `magentart::core` (MLX on Metal, TFLite and
 SentencePiece for the MusicCoCa style model).
 
-Type a prompt, set the temperature, top-k and guidance, press Play: the model
+Type a prompt (or several, or drop in audio), play notes, press Play: the model
 generates 48 kHz stereo in 40 ms frames on its own thread, into a lock-free
 ring buffer the audio callback copies out of.
 
@@ -25,7 +25,9 @@ separately (see [Weights](#weights)) and follow their terms.
   0-1 underruns per 20 s render even with the machine under heavy unrelated
   load (one run with 1024-sample blocks had a burst of 5). Not yet measured on
   an idle machine.
-- Live playback through the `MagnetaPlayer` app (Play) has not been tested yet.
+- Live playback through the `MagnetaPlayer` app starts and runs on a MacBook
+  Pro (M5 Max): the window's frame readout sits at 22-27% of the 40 ms budget.
+  Only short runs so far; nobody has listened to a long session yet.
 - The Magenta backend is macOS on Apple Silicon only, because `magentart::core`
   is.
 - A second backend, `EDSLEngine`, runs `mrt2_small` on eacp's GPU DSL instead
@@ -74,10 +76,10 @@ separately (see [Weights](#weights)) and follow their terms.
 | `Lib/MagnetaRT/EDSL/Engine` | `EDSLEngine` (option `MAGNETA_RT_ENABLE_EDSL_ENGINE`, on): an inference thread that owns its GPU device, runs the LM and decoder per frame into a lock-free ring, and mirrors `RealtimeRunner`'s priming and level. Also `MusicCoCaEncoder` (TFLite) for text prompts, and `ReplayTokenSource`, which replays recorded tokens (`MAGNETA_EDSL_SOURCE=replay`) |
 | `Lib/MagnetaRT/Backends` | `createDefaultEngine()`: the Magenta engine where it was built, the silent one elsewhere, or whatever `MAGNETA_ENGINE=magenta\|edsl\|null` names. `createEngine(EngineKind)` for a specific one |
 | `Lib/MagnetaRT/Audio` | `Player`: the default output through MakeASound at 48 kHz stereo, pulling from an `Engine`, reporting the rate the device actually runs at, and metering L/R peak and RMS (`LevelMeter`) |
-| `Apps/Demo/MagnetaPlayer` | The window: model and resources paths, prompt, temperature / top-k / guidance faders, Play/Stop, status |
+| `Apps/Demo/MagnetaPlayer` | Upstream's MRT2 app rebuilt in eacp widgets (no WebView): up to six text or audio prompts as a list or a 2D surface, Prompt Strength, the model menu, temperature / top-k / No Drums, note controls, memory banks and prefill, transport and volume, MIDI input with the computer keyboard and an on-screen piano, frame timing, buffer size and a level meter. Controls the engine's `Capabilities` lack are greyed out. `Model/` holds its window-free logic (`magneta-player-model`) |
 | `Apps/Tools/MagnetaRender` | Headless check: loads a model (`--engine magenta\|edsl\|null`), pulls `render()` at real-time pace for N seconds with no audio device, writes a 48 kHz stereo WAV and prints load time, first-audio time, frame times, RTF, underruns, peak and RMS |
 | `Tools/Reference` | Python (upstream MLX model): exports the EDSL weights and dumps reference activations for the parity tests |
-| `Tests` | NanoTest: `CoreTests`, `EngineTests`, `EDSLTests` (LM kernels and the Depthformer against the reference), `EDSLCodecTests` (decoder, weights, MusicCoCa, `EDSLEngine`). Tests needing the weights or a GPU skip without them |
+| `Tests` | NanoTest: `CoreTests`, `EngineTests`, `EDSLTests` (LM kernels and the Depthformer against the reference), `EDSLCodecTests` (decoder, weights, MusicCoCa, `EDSLEngine`), `PlayerModelTests` (MagnetaPlayer's prompt deck, surface blend, QWERTY map and audio decoding). Tests needing the weights or a GPU skip without them |
 
 Headers are spelled `<MagnetaRT/...>`, next to eacp's own `<eacp/...>`, and
 everything lives in namespace `MRT`.
@@ -258,21 +260,29 @@ make them:
 ./build/Apps/Demo/MagnetaPlayer/MagnetaPlayer.app/Contents/MacOS/MagnetaPlayer \
     --model ~/Documents/Magenta/magenta-rt-v3/models/mrt2_small \
     --resources ~/Documents/Magenta/magenta-rt-v3/resources \
-    --prompt "disco funk" --autoplay
+    --autoplay
 ```
 
 Each argument is optional. If both paths exist, the model loads at startup.
-Otherwise the status line names the missing file: fix the paths in the window
-and press Load. `--model` accepts the `.mlxfn` file itself or the folder that
-holds it.
+Otherwise pick one from the MODEL menu at the top of the prompt panel: it lists
+the models under `$MAGENTA_HOME/magenta-rt-v3/models` and can choose any other
+model or resources folder. Downloading models from the window is not
+implemented; fetch them as described under [Weights](#weights). `--model`
+accepts the `.mlxfn` file itself or the folder that holds it. `--surface` opens
+on the 2D prompt surface, and `--screenshot <png>` renders the window to a PNG
+once it has settled (after the music starts, with `--autoplay`) and quits.
 
-The status line shows the device's actual sample rate once playing. The model
-renders 48 kHz and nothing resamples it, so if the device opens at another rate
-the line says RATE MISMATCH. In that case, set the output device to 48 kHz in
-Audio MIDI Setup.
+The window follows upstream's MRT2 app: the computer keyboard plays the piano
+(A W S E D F T G Y H U J K O L P ;, Z and X for octaves) unless a text field
+has the keyboard, and the MIDI INPUT menu picks a MIDI port instead. Audio
+prompts and audio prefill read WAV, FLAC and MP3.
+
+The model renders 48 kHz and nothing resamples it. If the output device opens
+at another rate, the status line under the controls says so; set the device to
+48 kHz in Audio MIDI Setup.
 
 To check the model without an audio device, run the headless tool. It accepts
-the same `--model`, `--resources` and `--prompt` arguments, plus `--seconds`
+the same `--model` and `--resources` arguments, plus `--prompt`, `--seconds`
 and `--output` for the WAV it writes:
 
 ```bash

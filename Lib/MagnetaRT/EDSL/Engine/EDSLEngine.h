@@ -32,6 +32,11 @@ std::string getEdslDirectory();
 // folder the Magenta backend wants, which this one has no use for).
 std::string findEdslWeights(const ModelPaths& paths);
 
+// The SpectroStream encoder's weights audio prefill runs on:
+// $MAGNETA_EDSL_ENCODER, else <edsl>/spectrostream_encoder.safetensors
+// (Tools/Reference/export_weights.py writes it).
+std::string getEdslEncoderWeightsPath();
+
 // The recorded tokens ReplayTokenSource plays by default:
 // <edsl>/reference/codec_reference.safetensors, or $MAGNETA_EDSL_CODES.
 std::string getDefaultReplayCodesPath();
@@ -41,11 +46,11 @@ std::string getDefaultReplayCodesPath();
 OwningPointer<FrameTokenSource> makeDefaultTokenSource();
 
 // The SpectroStream codes magentart's prefill_silence feeds: the encoder's
-// steady-state tokens for silence (spectrostream_encoder_step.mlxfn on zeros,
-// any frame past the first two; the first 12 of its levels). magentart
-// computes them once with its encoder; they are a constant of the codec, so
-// the EDSL engine has them built in and needs no encoder for a silent
-// prefill.
+// steady-state tokens for silence (spectrostream_encoder.mlxfn on zeros, its
+// middle frame; the first 12 of its levels, which SpectroStreamEncoder gives
+// too). magentart computes them once with its encoder; they are a constant of
+// the codec, so the EDSL engine has them built in and needs no encoder for a
+// silent prefill.
 inline constexpr FrameCodes silentCodes {681, 886, 404, 457, 991, 119, 1023, 35, 48, 121, 200, 6};
 
 // Magenta RealTime on eacp's GPU DSL: a FrameTokenSource for the tokens (the
@@ -86,6 +91,12 @@ inline constexpr FrameCodes silentCodes {681, 886, 404, 457, 991, 119, 1023, 35,
 //
 // Context: the reset target is the factory state or a snapshot (the last
 // prefill, loaded or saved context), as magentart's transformer_initial_state_.
+// Audio prefill is magentart's prefill_state: the clip (whole frames, at most
+// 28 s) through SpectroStreamEncoder, the first and last second of codes
+// dropped, the rest teacher-forced from the current state with the style
+// kept. The encoder is built on the inference thread for the call and freed
+// after it; it needs getEdslEncoderWeightsPath(), and without that file
+// audio prefill is reported unavailable.
 // A snapshot is this engine's own format: the source's state (the
 // Depthformer's KV rings, previous frame, step count and noise generator) and
 // the last codecHistoryFrames frames of codes the decoder played, which are
@@ -293,7 +304,11 @@ private:
     std::function<Result()> task;
     Result taskResult;
 
+    // Set by load(): the encoder weights, when present.
+    std::string encoderWeights;
+
     // Inference thread only.
+    eacp::GPU::Device* inferenceDevice = nullptr;
     bool generating = false;
     std::uint64_t framesMade = 0;
     std::unique_ptr<SpectroStreamDecoder> decoder;

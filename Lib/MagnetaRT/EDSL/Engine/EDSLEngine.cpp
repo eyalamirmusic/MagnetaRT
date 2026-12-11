@@ -4,6 +4,7 @@
 #include "ReplayTokenSource.h"
 
 #include <MagnetaRT/EDSL/Codec/SpectroStreamDecoder.h>
+#include <MagnetaRT/EDSL/Codec/SpectroStreamEncoder.h>
 #include <MagnetaRT/EDSL/Weights/SafeTensors.h>
 #include <MagnetaRT/Engine/ModelFiles.h>
 
@@ -222,6 +223,15 @@ std::string findEdslWeights(const ModelPaths& paths)
         .string();
 }
 
+std::string getEdslEncoderWeightsPath()
+{
+    if (const auto* override = std::getenv("MAGNETA_EDSL_ENCODER"); override && *override)
+        return override;
+
+    return (std::filesystem::path {getEdslDirectory()} / "spectrostream_encoder.safetensors")
+        .string();
+}
+
 std::string getDefaultReplayCodesPath()
 {
     if (const auto* override = std::getenv("MAGNETA_EDSL_CODES"); override && *override)
@@ -318,6 +328,12 @@ LoadResult EDSLEngine::load(const ModelPaths& paths)
     if (!std::filesystem::exists(weights))
         return {false, "no EDSL weights at " + weights
                            + " (Tools/Reference/export_weights.py writes them)"};
+
+    // Optional: without it everything but audio prefill works.
+    encoderWeights = getEdslEncoderWeightsPath();
+
+    if (!std::filesystem::exists(encoderWeights))
+        encoderWeights.clear();
 
     auto promise = std::promise<LoadResult> {};
     auto result = promise.get_future();
@@ -457,6 +473,7 @@ void EDSLEngine::runInference(std::string weightsPath, std::promise<LoadResult>*
     // Everything GPU-side is made, used and released on this thread, on this
     // thread's own Device.
     auto device = eacp::GPU::Device {};
+    inferenceDevice = &device;
     auto file = std::optional<SafeTensorsFile> {};
     auto result = LoadResult {true, {}};
 
@@ -502,6 +519,7 @@ void EDSLEngine::runInference(std::string weightsPath, std::promise<LoadResult>*
         source->release();
         decoder.reset();
         file.reset();
+        inferenceDevice = nullptr;
         promise->set_value(result);
         return;
     }
@@ -643,6 +661,7 @@ void EDSLEngine::runInference(std::string weightsPath, std::promise<LoadResult>*
     file.reset();
     codecHistory.clear();
     resetTarget.reset();
+    inferenceDevice = nullptr;
     finish();
 }
 
@@ -1324,7 +1343,7 @@ Capabilities EDSLEngine::getCapabilities() const
     capabilities.resetToFactory = context;
     capabilities.contextSnapshots = context;
     capabilities.silentPrefill = context;
-    capabilities.audioPrefill = false;
+    capabilities.audioPrefill = context && loaded && !encoderWeights.empty();
 
     capabilities.frameMetrics = true;
 
@@ -1513,10 +1532,55 @@ Result EDSLEngine::prefillSilence(int frames)
         });
 }
 
-Result EDSLEngine::prefillAudio(const float*, int)
+// magentart's prefill_state, as RealtimeRunner calls it: the clip's whole
+// frames (at most 28 s; the encoder's input past them is silence, as the
+// graph's zero padding is) encoded, the first and last prefillTrimFrames
+// frames of codes dropped, and the rest teacher-forced from the current
+// state — no reset first, the style kept (mask_musiccoca_during_prefill
+// false). The encoder lives on the inference thread for this call only.
+Result EDSLEngine::prefillAudio(const float* interleavedStereo, int frames)
 {
-    return {false, "audio prefill needs the SpectroStream encoder, which the EDSL "
-                   "engine does not have"};
+    if (!loaded)
+        return {false, "no model loaded"};
+
+    if (!source->hasContext())
+        return {false, "this engine's token source cannot be prefilled"};
+
+    if (encoderWeights.empty())
+        return {false, "audio prefill needs the SpectroStream encoder's weights at "
+                           + getEdslEncoderWeightsPath()
+                           + " (Tools/Reference/export_weights.py writes them)"};
+
+    if (interleavedStereo == nullptr || frames <= 0)
+        return {false, "no audio to prefill from"};
+
+    const auto codecFrames = std::min(frames, prefillMaxSamples) / engineFrameSamples;
+
+    if (codecFrames <= 2 * prefillTrimFrames)
+        return {false, "audio prefill needs more than 2 s of audio"};
+
+    const auto audio = std::span<const float> {
+        interleavedStereo, (size_t) codecFrames * engineFrameSamples * 2};
+
+    return runTask(
+        [this, audio, codecFrames]
+        {
+            auto codes = std::vector<std::int32_t> {};
+
+            {
+                auto file = SafeTensorsFile {encoderWeights};
+
+                if (!file.isValid())
+                    return Result {false, file.error()};
+
+                auto encoder = SpectroStreamEncoder {file, *inferenceDevice};
+                codes = encoder.encode(audio, codecFrames);
+            }
+
+            const auto first = codes.begin() + (long) prefillTrimFrames * codecLevelCount;
+            const auto last = codes.end() - (long) prefillTrimFrames * codecLevelCount;
+            return prefillCodes({first, last}, false);
+        });
 }
 
 void EDSLEngine::resetUnderruns()

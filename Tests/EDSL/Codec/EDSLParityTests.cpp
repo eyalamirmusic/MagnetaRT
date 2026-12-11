@@ -1,5 +1,9 @@
 #include "CodecTestSupport.h"
 
+#include <MagnetaRT/EDSL/Codec/SpectroStreamEncoder.h>
+#if MAGNETA_TEST_HAS_MAGENTART
+#include <mlx/mlx.h>
+#endif
 #include <MagnetaRT/EDSL/Engine/DepthformerTokenSource.h>
 #include <MagnetaRT/EDSL/Engine/EDSLEngine.h>
 #include <MagnetaRT/EDSL/Engine/MusicCoCaEncoder.h>
@@ -479,6 +483,308 @@ auto tPrefillMatchesMagentart = test("EDSL/Engine/Prefill/matchesMagentart") = [
 #endif
 };
 
+// Audio prefill end to end against magentart's prefill_state, as
+// RealtimeRunner calls it (trim 25 / 25, style kept): magentart through
+// spectrostream_encoder.mlxfn, the EDSL side through SpectroStreamEncoder and
+// the teacher-forced prefill EDSLEngine::prefillAudio runs, from the factory
+// state on both; then free-running greedy frames, which must be identical.
+// The clip is Tools/Reference's encoder test clip (12 s of the model's music),
+// and the same repeated to 28 s (see the note there for what is compared).
+auto tAudioPrefillMatchesMagentart = test("EDSL/Engine/Prefill/audioMatchesMagentart") = []
+{
+#if MAGNETA_TEST_HAS_MAGENTART
+    const auto encoderGraph = findPrefillEncoder(getDefaultModelPaths());
+    const auto clipPath = (std::filesystem::path {getEdslDirectory()} / "reference"
+                           / "encoder_reference.safetensors")
+                              .string();
+
+    if (!haveLM() || !haveMusicCoCa() || encoderGraph.empty()
+        || !std::filesystem::exists(getEdslEncoderWeightsPath())
+        || !std::filesystem::exists(clipPath))
+    {
+        std::printf("    skipped: needs a GPU, the EDSL weights and encoder, the MusicCoCa "
+                    "assets, %s and %s\n",
+                    prefillEncoderName,
+                    clipPath.c_str());
+        return;
+    }
+
+    auto reference = Magentart {};
+    auto edsl = EdslSource {};
+    check(reference.ok && edsl.ok, "both models loaded");
+    check(reference.engine.load_prefill_model(encoderGraph.c_str(), nullptr),
+          "magentart loaded the encoder graph");
+
+    if (!reference.ok || !edsl.ok)
+        return;
+
+    auto sampling = Sampling {};
+    sampling.temperature = 0.f;
+    reference.setSampling(sampling);
+    reference.engine.set_unmask_width(0);
+    reference.engine.set_onset_mode(0);
+    reference.engine.set_drumless(false);
+
+    auto clipFile = SafeTensorsFile {clipPath};
+    auto clipData = clipFile.data<float>("audio");
+    auto encoderWeights = SafeTensorsFile {getEdslEncoderWeightsPath()};
+    auto encoder = SpectroStreamEncoder {encoderWeights};
+
+    // The clip, and the clip repeated up to the 28 s prefill_state takes.
+    auto tiled = std::vector<float>((size_t) prefillMaxSamples * 2);
+
+    for (size_t i = 0; i < tiled.size(); ++i)
+        tiled[i] = clipData[i % clipData.size()];
+
+    auto clip = std::vector<float>(clipData.begin(), clipData.end());
+
+    auto controls = FrameControls {};
+    controls.sampling = sampling;
+    controls.hasStyle = true;
+    controls.style = testStyle;
+
+    auto prefillControls = controls;
+    prefillControls.maskStyle = false;
+    prefillControls.notes = makePrefillNoteConditions(false);
+
+    constexpr auto after = 25;
+
+    // Greedy frames after both prefills; how many of them are identical.
+    auto compareAfter = [&](const char* name)
+    {
+        auto matched = 0;
+
+        for (auto f = 0; f < after; ++f)
+        {
+            const auto mine = edsl.frame(controls);
+            const auto theirs = reference.frame();
+
+            if (mine != theirs && matched == f)
+                std::printf("    %s: frame %d differs\n      edsl:      %s\n      magentart: %s\n",
+                            name,
+                            f,
+                            describe(mine).c_str(),
+                            describe(theirs).c_str());
+
+            matched += mine == theirs ? 1 : 0;
+        }
+
+        std::printf("    %s: %d of %d frames after the prefill identical\n", name, matched, after);
+        return matched;
+    };
+
+    auto trim = [](const std::vector<std::int32_t>& codes)
+    {
+        return std::vector<std::int32_t>(codes.begin() + prefillTrimFrames * 12,
+                                         codes.end() - prefillTrimFrames * 12);
+    };
+
+    // 1. End to end on the clip: magentart's own encoder and EDSL's give the
+    //    same codes over the kept frames, so everything after is identical.
+    {
+        const auto frames = (int) (clip.size() / 2 / frameSamples);
+
+        reference.engine.reset_to_factory();
+        auto start = std::chrono::steady_clock::now();
+        check(reference.engine.prefill_state(
+                  clip.data(), frames * frameSamples, prefillTrimFrames, prefillTrimFrames,
+                  nullptr, nullptr, nullptr, false),
+              "magentart prefilled");
+        const auto magentartMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+                .count();
+
+        start = std::chrono::steady_clock::now();
+        const auto trimmed = trim(encoder.encode(std::span<const float> {clip}, frames));
+        const auto encodeMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+                .count();
+
+        edsl.source.reset();
+        start = std::chrono::steady_clock::now();
+        check(edsl.source.prefill(trimmed, prefillControls), "EDSL prefilled");
+        const auto prefillMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+                .count();
+
+        std::printf("    %d frames: magentart prefill_state %.0f ms; EDSL encode %.0f ms + "
+                    "teacher-forced %d frames %.0f ms\n",
+                    frames,
+                    magentartMs,
+                    encodeMs,
+                    (int) trimmed.size() / 12,
+                    prefillMs);
+
+        check(compareAfter("12 s clip") == after);
+    }
+
+    // 2. 28 s. The encoders agree on all but near ties: the EDSL one rounds
+    //    differently from the graph's MLX convolutions, so a level whose two
+    //    nearest codewords are within its f32 noise can pick the other (frame
+    //    291 of the clip, levels 10 and 11). One code like that inside the
+    //    context, and the greedy run after it can differ: the temporal stack's
+    //    41-frame windows compound over its layers. So the codes are checked
+    //    against the graph run directly, the LM part on the EDSL codes through
+    //    magentart's prefill_state_from_tokens (the rest of prefill_state),
+    //    and the end-to-end run is only reported.
+    {
+        namespace mx = mlx::core;
+        const auto frames = prefillMaxSamples / frameSamples;
+        const auto codes = encoder.encode(std::span<const float> {tiled}, frames);
+
+        auto graph = mx::import_function(encoderGraph);
+        auto waveform = mx::array(tiled.data(), {1, prefillMaxSamples, 2}, mx::float32);
+        auto graphCodes = graph({waveform})[0];
+        graphCodes = mx::astype(mx::slice(graphCodes, {0, 0, 0}, {1, frames, 12}), mx::int32);
+        mx::eval(graphCodes);
+
+        const auto* theirs = graphCodes.data<std::int32_t>();
+        auto framesIdentical = 0;
+        auto codesIdentical = 0;
+
+        for (auto i = 0; i < frames * 12; ++i)
+            codesIdentical += codes[(size_t) i] == theirs[i];
+
+        for (auto f = 0; f < frames; ++f)
+            framesIdentical +=
+                std::equal(theirs + f * 12, theirs + f * 12 + 12, codes.begin() + f * 12);
+
+        std::printf("    28 s: EDSL vs spectrostream_encoder.mlxfn codes: %d of %d frames, "
+                    "%d of %d codes identical\n",
+                    framesIdentical,
+                    frames,
+                    codesIdentical,
+                    frames * 12);
+        check(framesIdentical >= frames * 98 / 100, "the encoder codes match");
+
+        const auto trimmed = trim(codes);
+
+        reference.engine.reset_to_factory();
+        check(reference.engine.prefill_state_from_tokens(
+                  trimmed.data(), (int) trimmed.size() / 12, nullptr, nullptr, nullptr, false),
+              "magentart prefilled from the codes");
+        edsl.source.reset();
+        check(edsl.source.prefill(trimmed, prefillControls), "EDSL prefilled");
+        check(compareAfter("28 s, the EDSL codes on both") == after);
+
+        reference.engine.reset_to_factory();
+        check(reference.engine.prefill_state(tiled.data(),
+                                             prefillMaxSamples,
+                                             prefillTrimFrames,
+                                             prefillTrimFrames,
+                                             nullptr,
+                                             nullptr,
+                                             nullptr,
+                                             false),
+              "magentart prefilled");
+        edsl.source.reset();
+        check(edsl.source.prefill(trimmed, prefillControls), "EDSL prefilled");
+        compareAfter("28 s end to end (not required)");
+    }
+#else
+    std::printf("    skipped: magentart is not in this build\n");
+#endif
+};
+
+// The whole EDSLEngine after prefillAudio, played, against magentart driven
+// as RealtimeRunner does after a fresh load: the same audio frame for frame.
+auto tAudioPrefillEngine = test("EDSL/Engine/Prefill/audioEngineMatchesMagentart") = []
+{
+#if MAGNETA_TEST_HAS_MAGENTART
+    const auto encoderGraph = findPrefillEncoder(getDefaultModelPaths());
+    const auto clipPath = (std::filesystem::path {getEdslDirectory()} / "reference"
+                           / "encoder_reference.safetensors")
+                              .string();
+    constexpr auto frames = 20;
+
+    if (encoderGraph.empty() || !haveEngineWeights() || !haveMusicCoCa()
+        || !std::filesystem::exists(getEdslEncoderWeightsPath())
+        || !std::filesystem::exists(clipPath))
+    {
+        std::printf("    skipped: needs a GPU, the EDSL weights and encoder, the MusicCoCa "
+                    "assets, %s and %s\n",
+                    prefillEncoderName,
+                    clipPath.c_str());
+        return;
+    }
+
+    auto clipFile = SafeTensorsFile {clipPath};
+    auto clipData = clipFile.data<float>("audio");
+    auto clip = std::vector<float>(clipData.begin(), clipData.end());
+    const auto clipFrames = (int) (clip.size() / 2);
+
+    // magentart as RealtimeRunner drives it from a fresh load: prefill_state,
+    // then start's reset_state (back to the checkpoint) and frames.
+    auto expected = std::vector<std::vector<float>> {};
+    {
+        auto reference = Magentart {};
+        check(reference.ok, "magentart loaded");
+        reference.engine.load_prefill_model(encoderGraph.c_str(), nullptr);
+        auto sampling = Sampling {};
+        sampling.temperature = 0.f;
+        reference.setSampling(sampling);
+        reference.engine.reset_to_factory();
+        check(reference.engine.prefill_state(clip.data(), clipFrames, prefillTrimFrames,
+                                             prefillTrimFrames, nullptr, nullptr, nullptr, false));
+        reference.engine.reset_state();
+
+        for (auto f = 0; f < frames + 1; ++f)
+        {
+            auto left = std::vector<float>(frameSamples), right = std::vector<float>(frameSamples);
+            auto codes = FrameCodes {};
+            reference.engine.generate_frame(left.data(), right.data(), codes.data());
+            expected.push_back(left);
+        }
+    }
+
+    auto engine = EDSLEngine {};
+    engine.setPrompt("musiccoca:679,132,480,389,160,1010,254,533,156,85,874,981");
+    auto sampling = Sampling {};
+    sampling.temperature = 0.f;
+    engine.setSampling(sampling);
+    auto loaded = engine.load({});
+    check(loaded.ok, loaded.error);
+
+    if (!loaded.ok)
+        return;
+
+    waitFor([&] { return engine.getPromptState() == PromptState::Ready; });
+    auto prefilled = engine.prefillAudio(clip.data(), clipFrames);
+    check(prefilled.ok, prefilled.error);
+    engine.start();
+    const auto out = renderSamples(engine, frames * frameSamples);
+    engine.stop();
+
+    // Frame for frame, the third primed frame dropped as MagentaEngine plays
+    // (see replaysReference); compared by correlation, since the output stage
+    // scales and quantises. A different token anywhere shows as < 0.999.
+    auto worst = 1.0;
+
+    for (auto k = 0; k < frames; ++k)
+    {
+        const auto& y = expected[(size_t) (k < 2 ? k : k + 1)];
+        auto xy = 0.0, xx = 0.0, yy = 0.0;
+
+        for (auto i = 0; i < frameSamples; ++i)
+        {
+            const auto x = (double) out[(size_t) (2 * (k * frameSamples + i))];
+            xy += x * y[(size_t) i];
+            xx += x * x;
+            yy += (double) y[(size_t) i] * y[(size_t) i];
+        }
+
+        worst = std::min(worst, xy / std::sqrt(xx * yy + 1e-30));
+    }
+
+    std::printf("    %d frames after the prefill: worst correlation with magentart %.6f\n",
+                frames,
+                worst);
+    check(worst > 0.9999, "the engine plays what magentart does");
+#else
+    std::printf("    skipped: magentart is not in this build\n");
+#endif
+};
+
 // ---- Prompts ---------------------------------------------------------------
 
 // Weighted text prompts, live re-weighting and an audio prompt, through the
@@ -775,6 +1081,74 @@ auto tSilentPrefill = test("EDSL/Engine/Context/silentPrefill") = []
     engine.stop();
     check(maxDifference(plain, c) > 0.0, "a seed rotation is another take");
     check(maxDifference(c, d) == 0.0, "the same rotation repeats it");
+};
+
+// Audio prefill through the engine: available once the encoder's weights are
+// there, too-short clips refused, the prefilled state the reset target
+// (restarted twice, it plays the same), a stopped engine left stopped and a
+// running one carrying on. That the prefill is magentart's is
+// EDSL/Engine/Prefill/audioMatchesMagentart.
+auto tAudioPrefill = test("EDSL/Engine/Context/audioPrefill") = []
+{
+    const auto clipPath = (std::filesystem::path {getEdslDirectory()} / "reference"
+                           / "encoder_reference.safetensors")
+                              .string();
+
+    if (!haveEngineWeights() || !std::filesystem::exists(getEdslEncoderWeightsPath())
+        || !std::filesystem::exists(clipPath))
+    {
+        std::printf("    skipped: needs a GPU, the EDSL weights and encoder and %s\n",
+                    clipPath.c_str());
+        return;
+    }
+
+    auto clipFile = SafeTensorsFile {clipPath};
+    auto clip = clipFile.data<float>("audio");
+    const auto clipFrames = (int) (clip.size() / 2);
+
+    auto engine = EDSLEngine {};
+    engine.setPrompt("musiccoca:679,132,480,389,160,1010,254,533,156,85,874,981");
+    auto result = engine.load({});
+    check(result.ok, result.error);
+
+    if (!result.ok)
+        return;
+
+    check(engine.getCapabilities().audioPrefill, "audio prefill is available");
+    check(!engine.prefillAudio(clip.data(), 2 * engineSampleRate).ok, "2 s is too short");
+
+    const auto start = std::chrono::steady_clock::now();
+    auto prefill = engine.prefillAudio(clip.data(), clipFrames);
+    const auto ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    check(prefill.ok, prefill.error);
+    std::printf("    prefillAudio(%.1f s): %.0f ms\n", (double) clipFrames / engineSampleRate, ms);
+    check(!engine.isRunning(), "a stopped engine stays stopped");
+
+    constexpr auto length = 50 * frameSamples;
+    engine.start();
+    const auto a = renderSamples(engine, length);
+    engine.stop();
+    engine.start();
+    const auto b = renderSamples(engine, length);
+    engine.stop();
+    check(maxDifference(a, b) == 0.0, "the prefilled state is the reset target");
+
+    auto peak = 0.0;
+
+    for (auto sample: a)
+        peak = std::max(peak, (double) std::abs(sample));
+
+    std::printf("    peak over the 2 s after the prefill: %.3f\n", peak);
+    check(peak > 0.01, "it carries on with music");
+
+    // While running: it carries on from the new prefill.
+    engine.start();
+    renderSamples(engine, 5 * frameSamples);
+    check(engine.prefillAudio(clip.data(), clipFrames).ok);
+    check(engine.isRunning());
+    renderSamples(engine, 4 * frameSamples);
+    engine.stop();
 };
 
 // reset() while running: the stream starts over from the reset target, with

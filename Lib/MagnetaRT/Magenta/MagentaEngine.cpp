@@ -25,9 +25,6 @@ constexpr auto statusInFlight = 1;
 constexpr auto statusDone = 2;
 constexpr auto statusFailed = 3;
 
-// The runner's prefill drops the first and last second of the encoded audio.
-constexpr auto prefillTrimFrames = 25;
-
 bool isSlot(int slot)
 {
     return slot >= 0 && slot < maxPrompts;

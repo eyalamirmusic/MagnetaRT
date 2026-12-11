@@ -178,8 +178,10 @@ inline constexpr int midiNoteCount = 128;
 inline constexpr int defaultSilentPrefillFrames = 550;
 
 // Audio prefill input: 48 kHz stereo, at most 28 s (the SpectroStream
-// encoder's fixed input). The first and last second are trimmed.
+// encoder's fixed input). The first and last second are trimmed: the codec
+// frames RealtimeRunner::prefill_state drops at each end.
 inline constexpr int prefillMaxSamples = 28 * engineSampleRate;
+inline constexpr int prefillTrimFrames = 25;
 
 // ---------------------------------------------------------------------------
 

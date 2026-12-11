@@ -31,6 +31,7 @@ magneta_add_test_executable(EDSLCodecTests
         Codec/MusicCoCaTests.cpp
         Codec/SafeTensorsTests.cpp
         Codec/SpectroStreamDecoderTests.cpp
+        Codec/SpectroStreamEncoderTests.cpp
         ${MAGNETA_GPU_TEST_MAIN}
         TARGETS magneta-edsl magneta-edsl-engine magneta-engine eacp-cpu-compute)
 

@@ -29,7 +29,12 @@ set_source_files_properties(LM/Depthformer.cpp PROPERTIES SKIP_UNITY_BUILD_INCLU
 target_sources(magneta-edsl PRIVATE
         Codec/Conv2d.cpp
         Codec/InverseStft.cpp
-        Codec/SpectroStreamDecoder.cpp)
+        Codec/SpectroStreamDecoder.cpp
+        Codec/SpectroStreamEncoder.cpp)
+
+# Its own translation unit, as the decoder's twin: their file-local layer
+# tables share names.
+set_source_files_properties(Codec/SpectroStreamEncoder.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 
 # Weight files, shared by the codec and the LM.
 target_sources(magneta-edsl PRIVATE

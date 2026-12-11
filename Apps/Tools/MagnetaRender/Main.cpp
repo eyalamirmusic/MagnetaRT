@@ -32,7 +32,8 @@ constexpr auto usage =
     "                     [--seconds <n>] [--output <file.wav>] [--block <n>]\n"
     "                     [--temperature <t>] [--topk <k>] [--guidance <g>]\n"
     "                     [--note-guidance <g>] [--drum-guidance <g>]\n"
-    "                     [--prefill-silence] [--engine magenta|edsl|null]\n"
+    "                     [--prefill-silence] [--prefill-audio <file.wav>]\n"
+    "                     [--engine magenta|edsl|null]\n"
     "\n"
     "  --engine     which backend: magenta (MLX), edsl (eacp GPU: the\n"
     "               Depthformer LM, or recorded tokens with\n"
@@ -50,6 +51,9 @@ constexpr auto usage =
     "  --prefill-silence\n"
     "               fill the model's context with silence after load (the\n"
     "               MRT2 app's silent prefill), where the engine can.\n"
+    "  --prefill-audio\n"
+    "               fill it from a 48 kHz WAV instead (mono is doubled; at\n"
+    "               most 28 s are used, the first and last second dropped).\n"
     "\n"
     "  Pulls at real-time pace and never opens an audio device.\n";
 
@@ -62,6 +66,7 @@ struct Arguments
     int block = 512;
     MRT::Sampling sampling;
     bool prefillSilence = false;
+    std::string prefillAudio;
     std::optional<MRT::EngineKind> engine;
     bool understood = true;
 };
@@ -117,6 +122,8 @@ Arguments parseArguments(int argc, char* argv[])
             arguments.sampling.drumGuidance = (float) std::atof(argv[++i]);
         else if (argument == "--prefill-silence")
             arguments.prefillSilence = true;
+        else if (argument == "--prefill-audio" && hasValue)
+            arguments.prefillAudio = argv[++i];
         else if (argument == "--engine" && hasValue)
         {
             arguments.engine = MRT::parseEngineKind(argv[++i]);
@@ -203,6 +210,41 @@ bool writeWav(const std::string& path,
     return writer.finish() && sink.close();
 }
 
+// A 48 kHz WAV as interleaved stereo (mono doubled, channels past two
+// ignored); empty when it cannot be read or runs at another rate.
+std::vector<float> readStereoWav(const std::string& path)
+{
+    auto source = MakeASound::Files::FileSource {MakeASound::FilePath {path}};
+    auto reader = MakeASound::Files::WavReader {};
+
+    if (!reader.open(source) || reader.sampleRate() != MRT::engineSampleRate
+        || reader.numChannels() < 1)
+        return {};
+
+    const auto frames = (int) std::min<std::int64_t>(reader.numFrames(), 1 << 30);
+    auto channels = std::vector<std::vector<float>>((size_t) reader.numChannels(),
+                                                    std::vector<float>((size_t) frames));
+    auto pointers = std::vector<float*> {};
+
+    for (auto& channel: channels)
+        pointers.push_back(channel.data());
+
+    if (!reader.read(0, frames, pointers.data()))
+        return {};
+
+    const auto& left = channels[0];
+    const auto& right = channels.size() > 1 ? channels[1] : channels[0];
+    auto interleaved = std::vector<float>((size_t) frames * 2);
+
+    for (size_t i = 0; i < (size_t) frames; ++i)
+    {
+        interleaved[2 * i] = left[i];
+        interleaved[2 * i + 1] = right[i];
+    }
+
+    return interleaved;
+}
+
 struct Levels
 {
     float peak = 0.f;
@@ -272,6 +314,29 @@ int run(const Arguments& arguments)
                 describe(promptState),
                 secondsSince(promptStart));
     std::fflush(stdout);
+
+    if (!arguments.prefillAudio.empty())
+    {
+        const auto clip = readStereoWav(arguments.prefillAudio);
+
+        if (clip.empty())
+        {
+            std::printf("prefill:    cannot read %s as a 48 kHz WAV\n",
+                        arguments.prefillAudio.c_str());
+            return 1;
+        }
+
+        const auto prefillStart = Clock::now();
+        const auto prefill = engine->prefillAudio(clip.data(), (int) (clip.size() / 2));
+
+        std::printf("prefill:    %s (%.1f s of audio) after %.2f s%s%s\n",
+                    prefill.ok ? "audio" : "failed",
+                    (double) clip.size() / 2 / MRT::engineSampleRate,
+                    secondsSince(prefillStart),
+                    prefill.ok ? "" : ": ",
+                    prefill.error.c_str());
+        std::fflush(stdout);
+    }
 
     if (arguments.prefillSilence)
     {

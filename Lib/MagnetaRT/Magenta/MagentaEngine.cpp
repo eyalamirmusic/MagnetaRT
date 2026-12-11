@@ -147,8 +147,12 @@ LoadResult MagentaEngine::load(const ModelPaths& paths)
     }
 
     // load_model starts the runner's inference thread straight away; here the
-    // app decides when it generates.
+    // app decides when it generates. The frames it made before the stop (with
+    // no prompt yet) are dropped too: start() resets anyway, but an audio
+    // prefill builds on the current context, and a fresh load's should be
+    // the factory state.
     runner->stop();
+    runner->reset_to_factory();
 
     // Optional: without it everything but audio prefill works.
     if (const auto encoder = findPrefillEncoder(paths); !encoder.empty())

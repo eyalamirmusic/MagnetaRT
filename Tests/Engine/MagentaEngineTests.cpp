@@ -187,10 +187,13 @@ auto tTheWholeSurface = test("MagentaEngine/wholeSurface") = []
 
     if (canPrefill)
     {
-        // A short silent prefill while running carries on playing...
+        // A short silent prefill while running carries on playing: quietly
+        // at first (out of 2 s of silent context the music has taken about a
+        // second to come back), so the check is on the third second.
         const auto prefilled = engine->prefillSilence(50);
         check(prefilled.ok, prefilled.error);
         check(engine->isRunning());
+        renderFor(*engine, 2.0);
         check(renderFor(*engine, 1.0) > 1e-4, "it plays after the prefill");
     }
 
@@ -224,6 +227,12 @@ auto tTheWholeSurface = test("MagentaEngine/wholeSurface") = []
         const auto fromAudio = engine->prefillAudio(audio.data(), 4 * engineSampleRate);
         check(fromAudio.ok, fromAudio.error);
         check(!engine->isRunning());
+        check(!engine->prefillAudio(audio.data(), 2 * engineSampleRate).ok, "2 s is too short");
+
+        // ...and the prefilled state is where it starts.
+        engine->start();
+        check(renderFor(*engine, 1.5) > 1e-4, "it plays after the audio prefill");
+        engine->stop();
     }
     else
     {

@@ -542,7 +542,9 @@ void Session::prefillFromFile(const std::string& path)
         },
         [this, clip, result]
         {
-            if (!clip->empty())
+            // Only a clip the engine took: one it refused (too short, say)
+            // would fail again from the custom bank.
+            if (result->ok && !clip->empty())
                 customPrefill = clip;
 
             say(result->ok ? std::string {} : result->error);

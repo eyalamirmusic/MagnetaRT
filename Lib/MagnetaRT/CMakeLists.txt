@@ -6,9 +6,23 @@ add_subdirectory(Core)
 add_subdirectory(Engine)
 
 # Magenta RealTime through magentart::core: MLX on Metal, Apple Silicon only.
-# The eacp GPU-DSL rewrite of the models will be a sibling of this directory.
 if (TARGET magentart::core)
     add_subdirectory(Magenta)
+endif ()
+
+# The models rewritten in eacp's GPU DSL: ComputeProgram kernels over eacp-gpu,
+# which is cross-platform, so this builds everywhere the Magenta backend does
+# not. The kernels themselves are not in the MagnetaRT target.
+add_subdirectory(EDSL)
+
+# The Engine over the EDSL models (EDSLEngine). Built by default so the
+# backends can hand it out on request — createEngine(EngineKind::EDSL), or
+# MAGNETA_ENGINE=edsl for createDefaultEngine() — while the default engine
+# stays Magenta wherever that is built.
+option(MAGNETA_RT_ENABLE_EDSL_ENGINE "Build the eacp GPU-DSL engine backend (EDSLEngine)" ON)
+
+if (MAGNETA_RT_ENABLE_EDSL_ENGINE)
+    add_subdirectory(EDSL/Engine)
 endif ()
 
 # Which engine createDefaultEngine() hands out, decided by what was built.

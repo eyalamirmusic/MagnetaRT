@@ -11,5 +11,11 @@ function(magneta_add_test_executable target)
     magneta_embed_app_info(${target})
 endfunction()
 
+# The entry point a GPU-touching test executable links instead of NanoTest's
+# own — see Support/GpuTestMain.cpp. Named here so each such module lists it in
+# SOURCES beside NO_MAIN rather than keeping a copy of its own.
+set(MAGNETA_GPU_TEST_MAIN "${CMAKE_CURRENT_LIST_DIR}/Support/GpuTestMain.cpp")
+
 add_subdirectory(Core)
 add_subdirectory(Engine)
+add_subdirectory(EDSL)

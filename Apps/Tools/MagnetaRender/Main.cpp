@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -30,7 +31,13 @@ constexpr auto usage =
     "usage: MagnetaRender [--model <path>] [--resources <dir>] [--prompt <text>]\n"
     "                     [--seconds <n>] [--output <file.wav>] [--block <n>]\n"
     "                     [--temperature <t>] [--topk <k>] [--guidance <g>]\n"
+    "                     [--engine magenta|edsl|null]\n"
     "\n"
+    "  --engine     which backend: magenta (MLX), edsl (eacp GPU: the\n"
+    "               Depthformer LM, or recorded tokens with\n"
+    "               MAGNETA_EDSL_SOURCE=replay; takes --model as its codec\n"
+    "               .safetensors weights if given one), or null.\n"
+    "               Default: $MAGNETA_ENGINE, else the build's default.\n"
     "  --model      an exported .mlxfn, or the folder holding one. Default:\n"
     "               $MAGENTA_HOME/magenta-rt-v3/models/mrt2_small\n"
     "  --resources  the folder holding musiccoca/. Default:\n"
@@ -50,6 +57,7 @@ struct Arguments
     double seconds = 20.0;
     int block = 512;
     MRT::Sampling sampling;
+    std::optional<MRT::EngineKind> engine;
     bool understood = true;
 };
 
@@ -98,6 +106,11 @@ Arguments parseArguments(int argc, char* argv[])
             arguments.sampling.topK = std::atoi(argv[++i]);
         else if (argument == "--guidance" && hasValue)
             arguments.sampling.guidance = (float) std::atof(argv[++i]);
+        else if (argument == "--engine" && hasValue)
+        {
+            arguments.engine = MRT::parseEngineKind(argv[++i]);
+            arguments.understood = arguments.understood && arguments.engine.has_value();
+        }
         else
             arguments.understood = false;
     }
@@ -213,7 +226,14 @@ double toDecibels(double gain)
 
 int run(const Arguments& arguments)
 {
-    auto engine = MRT::createDefaultEngine();
+    auto engine = arguments.engine ? MRT::createEngine(*arguments.engine)
+                                   : MRT::createDefaultEngine();
+
+    if (engine == nullptr)
+    {
+        std::printf("that engine is not in this build\n");
+        return 2;
+    }
 
     std::printf("engine:     %s\n", engine->getName().c_str());
     std::printf("model:      %s\n", arguments.paths.model.c_str());

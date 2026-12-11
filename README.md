@@ -26,10 +26,42 @@ separately (see [Weights](#weights)) and follow their terms.
   load (one run with 1024-sample blocks had a burst of 5). Not yet measured on
   an idle machine.
 - Live playback through the `MagnetaPlayer` app (Play) has not been tested yet.
-- macOS on Apple Silicon only, because `magentart::core` is. The library is
-  laid out for a second backend. The plan is to rewrite the models in eacp's GPU
-  DSL and put them behind the same `MRT::Engine` interface, which also makes the
-  project cross-platform.
+- The Magenta backend is macOS on Apple Silicon only, because `magentart::core`
+  is.
+- A second backend, `EDSLEngine`, runs `mrt2_small` on eacp's GPU DSL instead
+  of MLX, behind the same `MRT::Engine` interface. It is built by default, but
+  the default engine is still Magenta. Select it with
+  `MagnetaRender --engine edsl`, `MAGNETA_ENGINE=edsl`, or
+  `MRT::createEngine(MRT::EngineKind::EDSL)`. It needs weights exported by
+  `Tools/Reference` (see [EDSL weights](#edsl-weights)).
+  - Ported: the Depthformer LM (8-bit weights, the shipped graph's numerics),
+    the SpectroStream decoder (RVQ, convs, iSTFT and overlap-add, streaming),
+    and MusicCoCa text prompts. The MusicCoCa port keeps the upstream TFLite
+    models, so text prompts need the TFLite/SentencePiece targets that the
+    Magenta build brings. `musiccoca:<12 ids>` prompts work without them.
+  - Parity, Mac Studio. Same `musiccoca:` tokens, temperature 0, 20 s,
+    `--engine magenta` against `--engine edsl`, compared sample for sample with
+    no offset or gain correction: the greedy tokens are identical for all 500
+    frames, and the audio is within 1 int16 LSB everywhere (half the samples
+    are 1 LSB off, because the two quantise differently). With
+    `MAGNETA_EDSL_QUANTIZE=1`, which snaps the output to the graph's int16,
+    99.8% of samples are identical and the rest are within 1 LSB. The engine
+    reproduces Magenta's output stage:
+    - level: `clip(0.5 * codec)`;
+    - start-up: three primed frames, the first being the codec's lookahead
+      silence;
+    - the frame drop: magentart's 4096-sample ring has no room for the third
+      primed frame, so that frame is dropped.
+  - Speed (`MagnetaRender`, 20 s, Mac Studio). One GPU decode is about 2.6 ms
+    and one LM step about 2.2–2.5 ms back to back. Paced at 40 ms, a frame
+    takes 11–15 ms mean (max 15–25 ms), because the GPU clocks down between
+    frames: RTF about 0.27–0.37 with 0 underruns, against about 0.3 for
+    Magenta.
+  - Not yet tested:
+    - Windows and Linux. The kernels go through eacp's D3D12 / Vulkan backends
+      but have only been built and run on Metal.
+    - Live playback through `MagnetaPlayer`.
+    - `mrt2_base`.
 
 ## Layout
 
@@ -38,11 +70,14 @@ separately (see [Weights](#weights)) and follow their terms.
 | `Lib/MagnetaRT/Core` | Shared types and the library version. Links `eacp-core` |
 | `Lib/MagnetaRT/Engine` | The backend seam: `Engine` (load, start/stop, prompt, sampling, a lock-free `render`), the parameter ranges, `NullEngine`, and the default weights locations |
 | `Lib/MagnetaRT/Magenta` | `MagentaEngine`, a thin layer over `magentart::core::RealtimeRunner`. Apple Silicon only. `magentart::core` is linked PRIVATE, so no MLX header gets past it |
-| `Lib/MagnetaRT/Backends` | `createDefaultEngine()`: the Magenta engine where it was built, the silent one elsewhere |
+| `Lib/MagnetaRT/EDSL` | `magneta-edsl`: the model kernels in eacp's GPU DSL. `LM/` the Depthformer, `Codec/` the SpectroStream decoder (output gain, clip and optional int16 quantisation fused into its final overlap-add), `Weights/` a zero-copy mmap SafeTensors loader |
+| `Lib/MagnetaRT/EDSL/Engine` | `EDSLEngine` (option `MAGNETA_RT_ENABLE_EDSL_ENGINE`, on): an inference thread that owns its GPU device, runs the LM and decoder per frame into a lock-free ring, and mirrors `RealtimeRunner`'s priming and level. Also `MusicCoCaEncoder` (TFLite) for text prompts, and `ReplayTokenSource`, which replays recorded tokens (`MAGNETA_EDSL_SOURCE=replay`) |
+| `Lib/MagnetaRT/Backends` | `createDefaultEngine()`: the Magenta engine where it was built, the silent one elsewhere, or whatever `MAGNETA_ENGINE=magenta\|edsl\|null` names. `createEngine(EngineKind)` for a specific one |
 | `Lib/MagnetaRT/Audio` | `Player`: the default output through MakeASound at 48 kHz stereo, pulling from an `Engine`, and reporting the rate the device actually runs at |
 | `Apps/Demo/MagnetaPlayer` | The window: model and resources paths, prompt, temperature / top-k / guidance faders, Play/Stop, status |
-| `Apps/Tools/MagnetaRender` | Headless check: loads a model, pulls `render()` at real-time pace for N seconds with no audio device, writes a 48 kHz stereo WAV and prints load time, first-audio time, RTF, underruns, peak and RMS |
-| `Tests` | NanoTest: `CoreTests`, `EngineTests` |
+| `Apps/Tools/MagnetaRender` | Headless check: loads a model (`--engine magenta\|edsl\|null`), pulls `render()` at real-time pace for N seconds with no audio device, writes a 48 kHz stereo WAV and prints load time, first-audio time, frame times, RTF, underruns, peak and RMS |
+| `Tools/Reference` | Python (upstream MLX model): exports the EDSL weights and dumps reference activations for the parity tests |
+| `Tests` | NanoTest: `CoreTests`, `EngineTests`, `EDSLTests` (LM kernels and the Depthformer against the reference), `EDSLCodecTests` (decoder, weights, MusicCoCa, `EDSLEngine`). Tests needing the weights or a GPU skip without them |
 
 Headers are spelled `<MagnetaRT/...>`, next to eacp's own `<eacp/...>`, and
 everything lives in namespace `MRT`.
@@ -179,6 +214,25 @@ above, or wherever you point the app.
 
 `mrt2_base` (2.4B) needs a Pro or Max chip to keep up in real time. Point
 `--model` at its folder to try it.
+
+### EDSL weights
+
+The EDSL engine reads its own weight files from `$MAGENTA_HOME/magenta-rt-v3/edsl/`:
+`mrt2_small_weights.safetensors` (the codec in f32, the LM in bf16) and
+`mrt2_small_weights_q8.safetensors` (the LM's matrices in 8-bit, which the engine
+uses). Tensors are 256-byte aligned, so they map straight into GPU buffers. To
+make them:
+
+1. Configure the main CMake build once, which fetches the upstream source.
+2. Set up `Tools/Reference` as its README describes (a venv with mlx 0.32.1
+   and sequence-layers).
+3. Run `.venv/bin/python export_weights.py` there. It downloads the
+   `google/magenta-realtime-2` checkpoint on first use.
+4. Optionally, `make_reference.py` writes the reference activations the parity
+   tests compare against.
+
+`MAGNETA_EDSL_LM` points the engine at another LM file. A `.safetensors`
+`--model` replaces the codec weights.
 
 ### Running
 

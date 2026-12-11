@@ -11,6 +11,13 @@ else ()
     target_compile_definitions(magneta-backends PRIVATE MAGNETA_RT_HAS_MAGENTA=0)
 endif ()
 
+if (TARGET magneta-edsl-engine)
+    target_link_libraries(magneta-backends PRIVATE magneta-edsl-engine)
+    target_compile_definitions(magneta-backends PRIVATE MAGNETA_RT_HAS_EDSL=1)
+else ()
+    target_compile_definitions(magneta-backends PRIVATE MAGNETA_RT_HAS_EDSL=0)
+endif ()
+
 target_sources(magneta-backends PRIVATE
         Backends.cpp)
 

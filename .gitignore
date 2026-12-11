@@ -40,3 +40,7 @@ compile_commands.json
 *.mlxfn
 *.safetensors
 *.tflite
+
+# Python venv for the reference tooling
+Tools/Reference/.venv/
+__pycache__/

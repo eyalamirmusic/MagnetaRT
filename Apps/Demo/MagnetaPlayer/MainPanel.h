@@ -1,82 +1,70 @@
 #pragma once
 
 #include "Session.h"
+#include "UI/BottomBar.h"
+#include "UI/Panels.h"
+#include "UI/PromptPanel.h"
 
-#include <eacp/UI/UI.h>
+#include "Model/QwertyKeyboard.h"
 
 #include <string>
 
 namespace MagnetaPlayer
 {
-namespace UI = eacp::UI;
-
-// A caption, a fader and the value it is at, for one sampling parameter.
-struct ParameterRow
-{
-    explicit ParameterRow(std::string caption);
-
-    UI::Label caption;
-    UI::Slider slider;
-    UI::Label value;
-};
-
-// The window's one component tree: where the model is, what to play, how to
-// sample it, and whether it is playing.
+// The window's one component tree, laid out as the MRT2 app's App.tsx lays
+// out its page: the prompt panel on the left, the global controls, note
+// controls and memory banks on the right, the transport, piano and meters
+// along the bottom.
+//
+// Every control talks to the Session, and every control the active engine's
+// Capabilities do not offer is greyed out.
 class MainRoot final : public UI::Component
 {
 public:
     explicit MainRoot(Session& sessionToUse);
 
-    // Everything that changes on a tick.
+    // Everything that changes on a tick. From the window's timer.
     void refresh();
+
+    // Puts the controls where the engine is (after a load).
+    void showEngineState();
+
+    // Switches the prompt panel to the 2D surface, where the engine allows it.
+    void showSurface() { prompts.showSurfaceView(); }
 
     void paint(UI::Graphics& g) override;
     void resized() override;
+    bool keyDown(const UI::KeyEvent& event) override;
+    bool keyUp(const UI::KeyEvent& event) override;
+    void focusLost() override;
 
 private:
     void wireControls();
-    void loadFromFields();
-    void applyPrompt();
-    void applySampling();
-    void togglePlayback();
-
-    void applyPlayButtonState();
-    void showSampling(const MRT::Sampling& sampling);
-
-    std::string statusText() const;
-    std::string footerText() const;
+    void applyCapabilities(const MRT::Capabilities& capabilities);
+    UI::PopupMenu buildMidiMenu();
+    void releaseQwertyNotes();
+    void updateOctave();
+    void setActiveBank(std::string name);
+    bool qwertyIsLive() const;
+    std::string statusLine() const;
 
     Session& session;
 
-    UI::Label title {"MagnetaRT"};
-    UI::Label status;
+    PromptPanel prompts {session};
+    GlobalControls global;
+    NoteControls notes;
+    MemoryBanks banks;
+    BottomBar bottom;
+    VolumePopup volumePopup;
+    TooltipLayer tooltips;
 
-    UI::Label modelCaption {"model"};
-    UI::TextEditor modelField;
-    UI::Label resourcesCaption {"resources"};
-    UI::TextEditor resourcesField;
-    UI::Button loadButton {"Load"};
-
-    UI::Label promptCaption {"prompt"};
-    UI::TextEditor promptField;
-    UI::Button promptButton {"Set"};
-
-    ParameterRow temperature {"temperature"};
-    ParameterRow topK {"top-k"};
-    ParameterRow guidance {"guidance"};
-
-    UI::Button playButton {"Play"};
-
-    UI::Label footer;
-    UI::Label errorLine;
-
-    // What the button is already showing, so a tick that changed nothing
-    // about it does not repaint it.
-    // Start as the default accent draws them, so the first refresh greys
-    // whichever is not available yet.
-    bool playIsAvailable = true;
-    bool playShowsStop = false;
-    bool loadIsAvailable = true;
+    QwertyKeyboard qwerty;
+    std::string message;
+    std::string lastSessionStatus;
+    std::string shownStatus;
+    std::string activeBank;
+    double clock = 0.0;
+    float lastVolume = 0.f;
 };
 
 class MainPanel final : public UI::ComponentHost
@@ -85,6 +73,8 @@ public:
     explicit MainPanel(Session& session);
 
     void refresh() { root.refresh(); }
+    void showEngineState() { root.showEngineState(); }
+    void showSurface() { root.showSurface(); }
 
 private:
     MainRoot root;

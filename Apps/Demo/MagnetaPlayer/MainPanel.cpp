@@ -1,329 +1,533 @@
 #include "MainPanel.h"
 
-#include <array>
-#include <cstdio>
-#include <utility>
+#include "Model/AudioFile.h"
+
+#include <eacp/Core/Core.h>
+
+#include <chrono>
 
 namespace MagnetaPlayer
 {
 namespace
 {
-constexpr auto padding = 12.f;
-constexpr auto rowHeight = 28.f;
-constexpr auto rowGap = 8.f;
-constexpr auto captionWidth = 84.f;
-constexpr auto valueWidth = 56.f;
-constexpr auto lineHeight = 16.f;
-constexpr auto smallText = 11.f;
+// The MRT2 app's fixed page: a 460-point prompt panel beside the controls,
+// a 90-point bar along the bottom.
+constexpr auto promptPanelWidth = 460.f;
+constexpr auto bottomBarHeight = 90.f;
+constexpr auto columnPadding = 20.f;
+constexpr auto columnGap = 28.f;
+constexpr auto globalHeight = 110.f;
+constexpr auto noteControlsWidth = 200.f;
+constexpr auto lowerRowGap = 18.f;
 
-std::string formatted(const char* format, double value)
+double secondsNow()
 {
-    auto buffer = std::array<char, 48> {};
-    std::snprintf(buffer.data(), buffer.size(), format, value);
-
-    return buffer.data();
-}
-
-// Label::setText repaints whatever it is handed, and the status line is rebuilt
-// thirty times a second out of numbers that change far less often.
-void setLabelText(UI::Label& label, std::string text)
-{
-    if (label.getText() != text)
-        label.setText(std::move(text));
-}
-
-// A control that is waiting on something is drawn in the outline colour in
-// place of the accent; the widget tier has no disabled state of its own.
-UI::Color availabilityAccent(bool available)
-{
-    const auto& theme = UI::defaultTheme();
-
-    return theme.get(available ? UI::ThemeKeys::accent : UI::ThemeKeys::outline);
-}
-
-std::string promptStateText(MRT::PromptState state)
-{
-    switch (state)
-    {
-        case MRT::PromptState::None:
-            return "no prompt";
-        case MRT::PromptState::Encoding:
-            return "encoding prompt...";
-        case MRT::PromptState::Ready:
-            return "prompt ready";
-        case MRT::PromptState::Failed:
-            return "prompt failed";
-    }
-
-    return {};
+    using namespace std::chrono;
+    return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
 } // namespace
-
-ParameterRow::ParameterRow(std::string captionText)
-    : caption(std::move(captionText))
-{
-    caption.setThemeColour(UI::ThemeKeys::dimText);
-    caption.setFontSize(smallText);
-    value.setFontSize(smallText);
-    value.setJustification(UI::Justification::Right);
-}
 
 MainRoot::MainRoot(Session& sessionToUse)
     : session(sessionToUse)
 {
-    title.setFontSize(15.f);
-    status.setJustification(UI::Justification::Right);
+    // Clicking anywhere that is not a text field takes the keyboard back
+    // from it, so the computer keyboard plays the piano again.
+    setWantsKeyboardFocus(true);
+    setInterceptsMouseClicks(true);
 
-    for (auto* label: {&status,
-                       &modelCaption,
-                       &resourcesCaption,
-                       &promptCaption,
-                       &footer})
-    {
-        label->setThemeColour(UI::ThemeKeys::dimText);
-        label->setFontSize(smallText);
-    }
+    tooltips.setInterceptsMouseClicks(false);
 
-    errorLine.setColour({0.98f, 0.42f, 0.38f, 1.f});
-    errorLine.setFontSize(smallText);
+    addChildren({prompts, global, notes, banks, bottom});
+    addChildComponent(volumePopup);
+    addAndMakeVisible(tooltips);
 
-    modelField.setText(session.getPaths().model);
-    modelField.setPlaceholder("path to an exported .mlxfn, or its folder");
-    resourcesField.setText(session.getPaths().resources);
-    resourcesField.setPlaceholder("folder holding musiccoca/");
-    promptField.setText(session.getPrompt());
-    promptField.setPlaceholder("a text prompt, e.g. \"ambient pads with sub bass\"");
-
-    playButton.setToggleable(true);
-
-    temperature.slider.setDefaultValue(
-        MRT::temperatureRange.toNormalised(MRT::temperatureRange.defaultValue));
-    topK.slider.setDefaultValue(MRT::topKRange.toNormalised(MRT::topKRange.defaultValue));
-    guidance.slider.setDefaultValue(
-        MRT::guidanceRange.toNormalised(MRT::guidanceRange.defaultValue));
-
-    showSampling(session.getSampling());
     wireControls();
+    showEngineState();
+    updateOctave();
+}
 
-    addChildren({title, status});
-    addChildren({modelCaption, modelField, resourcesCaption, resourcesField, loadButton});
-    addChildren({promptCaption, promptField, promptButton});
-
-    for (auto* row: {&temperature, &topK, &guidance})
-        addChildren({row->caption, row->slider, row->value});
-
-    addChildren({playButton, footer, errorLine});
+bool MainRoot::qwertyIsLive() const
+{
+    return session.isComputerKeyboardSelected() && session.getCapabilities().midiNotes;
 }
 
 void MainRoot::wireControls()
 {
-    loadButton.onClick = [this] { loadFromFields(); };
-    modelField.onReturnKey = [this](const std::string&) { loadFromFields(); };
-    resourcesField.onReturnKey = [this](const std::string&) { loadFromFields(); };
+    // ---- Global controls ------------------------------------------------------
 
-    promptButton.onClick = [this] { applyPrompt(); };
-    promptField.onReturnKey = [this](const std::string&) { applyPrompt(); };
-
-    for (auto* row: {&temperature, &topK, &guidance})
-        row->slider.onValueChange = [this](float) { applySampling(); };
-
-    playButton.onClick = [this] { togglePlayback(); };
-}
-
-void MainRoot::loadFromFields()
-{
-    session.load({.model = modelField.getText(), .resources = resourcesField.getText()});
-    refresh();
-}
-
-void MainRoot::applyPrompt()
-{
-    session.setPrompt(promptField.getText());
-    refresh();
-}
-
-void MainRoot::applySampling()
-{
-    // The fields this window has no fader for keep what the engine has.
-    auto sampling = session.getSampling();
-
-    sampling.temperature =
-        MRT::temperatureRange.fromNormalised(temperature.slider.getValue());
-    sampling.topK = (int) MRT::topKRange.fromNormalised(topK.slider.getValue());
-    sampling.guidance = MRT::guidanceRange.fromNormalised(guidance.slider.getValue());
-
-    session.setSampling(sampling);
-
-    // Shown as the engine clamped it, which is what it plays.
-    showSampling(session.getSampling());
-}
-
-// The value labels follow the engine; the faders are set silently so a value
-// arriving from it does not come back out as a change.
-void MainRoot::showSampling(const MRT::Sampling& sampling)
-{
-    temperature.slider.setValue(MRT::temperatureRange.toNormalised(sampling.temperature));
-    topK.slider.setValue(MRT::topKRange.toNormalised((float) sampling.topK));
-    guidance.slider.setValue(MRT::guidanceRange.toNormalised(sampling.guidance));
-
-    setLabelText(temperature.value, formatted("%.2f", sampling.temperature));
-    setLabelText(topK.value, std::to_string(sampling.topK));
-    setLabelText(guidance.value, formatted("%.2f", sampling.guidance));
-}
-
-void MainRoot::togglePlayback()
-{
-    if (!session.hasModel())
+    global.temperature.onValueChange = [this](float value)
     {
-        playButton.setToggleState(false);
-        return;
+        auto sampling = session.getSampling();
+        sampling.temperature = value;
+        session.setSampling(sampling);
+    };
+    global.topK.onValueChange = [this](float value)
+    {
+        auto sampling = session.getSampling();
+        sampling.topK = (int) value;
+        session.setSampling(sampling);
+    };
+    global.noDrums.onChange = [this](bool checked)
+    {
+        auto generation = session.getGeneration();
+        generation.drumless = checked;
+        session.setGeneration(generation);
+    };
+    global.reset->onClick = [this]
+    {
+        global.temperature.setValue(MRT::temperatureRange.defaultValue, true);
+        global.topK.setValue(MRT::topKRange.defaultValue, true);
+        global.noDrums.setChecked(false, true);
+    };
+
+    // ---- Note controls --------------------------------------------------------
+
+    notes.noteStrength.onValueChange = [this](float value)
+    {
+        auto sampling = session.getSampling();
+        sampling.noteGuidance = value;
+        session.setSampling(sampling);
+    };
+    notes.solo.onChange = [this](bool checked)
+    {
+        auto generation = session.getGeneration();
+        generation.unmaskWidth = checked ? MRT::unmaskWidthSolo : 0;
+        session.setGeneration(generation);
+    };
+    notes.midiGate.onChange = [this](bool checked)
+    {
+        auto playback = session.getPlayback();
+        playback.midiGate = checked;
+        session.setPlayback(playback);
+    };
+    notes.autoStrum.onChange = [this](bool checked)
+    {
+        // Upstream's Auto-Strum is "onsetmode off": every frame is an onset,
+        // so a held note keeps being played again.
+        auto generation = session.getGeneration();
+        generation.onsetMode = checked ? MRT::OnsetMode::Mask : MRT::OnsetMode::Unmask;
+        session.setGeneration(generation);
+    };
+    notes.reset->onClick = [this]
+    {
+        notes.noteStrength.setValue(MRT::noteGuidanceRange.defaultValue, true);
+        notes.solo.setChecked(false, true);
+        notes.midiGate.setChecked(false, true);
+        notes.autoStrum.setChecked(true, true);
+    };
+
+    // ---- Prompt strength --------------------------------------------------------
+
+    prompts.strength.onValueChange = [this](float value)
+    {
+        auto sampling = session.getSampling();
+        sampling.guidance = value;
+        session.setSampling(sampling);
+    };
+    prompts.onMessage = [this](const std::string& text)
+    {
+        message = text;
+        repaint();
+    };
+
+    // ---- Memory banks -----------------------------------------------------------
+
+    for (auto i = 0; i < 3; ++i)
+    {
+        banks.saveButtons[(size_t) i]->onClick = [this, i] { session.saveBank(i); };
+        banks.loadButtons[(size_t) i]->onClick = [this, i]
+        {
+            session.loadBank(i);
+            setActiveBank("bank" + std::to_string(i));
+        };
     }
 
-    if (playButton.getToggleState())
+    banks.factoryButton->onClick = [this]
     {
-        if (!session.play())
-            playButton.setToggleState(false);
-    }
-    else
-        session.stop();
+        session.resetToFactory();
+        setActiveBank("factory");
+    };
+    banks.silenceButton->onClick = [this]
+    {
+        session.silentPrefill();
+        setActiveBank("silence");
+    };
+    banks.customLoadButton->onClick = [this]
+    {
+        session.reloadCustomPrefill();
+        setActiveBank("custom");
+    };
+    banks.customUploadButton->onClick = [this]
+    {
+        auto options = eacp::Apps::FilePickerOptions {};
+        options.title = "Choose audio to fill the context with";
 
-    refresh();
+        for (const auto& extension: getReadableAudioExtensions())
+            options.allowedExtensions.push_back(extension);
+
+        eacp::Apps::chooseFileAsync(options,
+                                    [this](std::optional<std::string> path)
+                                    {
+                                        if (!path)
+                                            return;
+
+                                        session.prefillFromFile(*path);
+                                        setActiveBank("custom");
+                                    });
+    };
+
+    // ---- Transport ----------------------------------------------------------------
+
+    bottom.resetButton.setTooltip("Reset the audio context");
+    bottom.resetButton.onClick = [this] { session.reset(); };
+    bottom.playButton.onClick = [this] { session.togglePlayback(); };
+
+    bottom.volumeButton.setTooltip("Volume");
+    bottom.volumeButton.onClick = [this]
+    {
+        if (volumePopup.isOpen())
+        {
+            volumePopup.close();
+            return;
+        }
+
+        tooltips.hide();
+        const auto button = bottom.volumeButton.getBounds();
+        const auto origin = bottom.getBounds();
+        volumePopup.setDecibels(session.getPlayback().volumeDecibels);
+        volumePopup.open({origin.x + button.x, origin.y + button.y, button.w, button.h});
+    };
+    volumePopup.onChange = [this](float decibels)
+    {
+        auto playback = session.getPlayback();
+        playback.volumeDecibels = decibels;
+        playback.mute = decibels <= MRT::volumeRange.minimum;
+        session.setPlayback(playback);
+        bottom.setVolumeDecibels(decibels);
+    };
+
+    // ---- MIDI and the piano ----------------------------------------------------------
+
+    bottom.midiInput.buildMenu = [this] { return buildMidiMenu(); };
+
+    bottom.octaveDown.onClick = [this]
+    {
+        releaseQwertyNotes();
+        qwerty.octaveDown();
+        updateOctave();
+    };
+    bottom.octaveUp.onClick = [this]
+    {
+        releaseQwertyNotes();
+        qwerty.octaveUp();
+        updateOctave();
+    };
+
+    bottom.piano.isNoteHeld = [this](int note) { return session.getHeldNotes().isHeld(note); };
+    bottom.piano.onNoteOn = [this](int note) { session.noteOn(note); };
+    bottom.piano.onNoteOff = [this](int note) { session.noteOff(note); };
+
+    bottom.timing.onBufferChange = [this](int samples)
+    {
+        auto playback = session.getPlayback();
+        playback.bufferSamples = samples;
+        session.setPlayback(playback);
+    };
+}
+
+void MainRoot::showEngineState()
+{
+    const auto sampling = session.getSampling();
+    const auto generation = session.getGeneration();
+    const auto playback = session.getPlayback();
+
+    global.temperature.setValue(sampling.temperature);
+    global.topK.setValue((float) sampling.topK);
+    global.noDrums.setChecked(generation.drumless);
+
+    notes.noteStrength.setValue(sampling.noteGuidance);
+    notes.solo.setChecked(generation.unmaskWidth >= MRT::unmaskWidthSolo);
+    notes.midiGate.setChecked(playback.midiGate);
+    notes.autoStrum.setChecked(generation.onsetMode == MRT::OnsetMode::Mask);
+
+    prompts.strength.setValue(sampling.guidance);
+
+    bottom.setVolumeDecibels(playback.mute ? MRT::volumeRange.minimum
+                                           : playback.volumeDecibels);
+    bottom.timing.setBufferSamples(playback.bufferSamples);
+    lastVolume = playback.volumeDecibels;
+
+    prompts.recommit();
+    applyCapabilities(session.getCapabilities());
+}
+
+void MainRoot::applyCapabilities(const MRT::Capabilities& can)
+{
+    const auto loaded = session.hasModel();
+
+    global.temperature.setEnabled(can.temperature);
+    global.topK.setEnabled(can.topK);
+    global.noDrums.setEnabled(can.drumless);
+    global.reset->setEnabled(can.temperature || can.topK || can.drumless);
+
+    notes.noteStrength.setEnabled(can.noteGuidance);
+    notes.solo.setEnabled(can.unmaskWidth);
+    notes.midiGate.setEnabled(can.midiGate);
+    notes.autoStrum.setEnabled(can.onsetMode);
+    notes.reset->setEnabled(can.noteGuidance || can.unmaskWidth || can.midiGate
+                            || can.onsetMode);
+
+    for (auto i = 0; i < 3; ++i)
+    {
+        const auto filled = session.isBankFilled(i);
+        banks.banks[(size_t) i]->setEnabled(can.contextSnapshots);
+        banks.banks[(size_t) i]->setDot(filled);
+        banks.saveButtons[(size_t) i]->setEnabled(can.contextSnapshots && loaded);
+        banks.loadButtons[(size_t) i]->setEnabled(can.contextSnapshots && loaded && filled);
+    }
+
+    banks.empty.setEnabled(can.resetToFactory && loaded);
+    banks.silence.setEnabled(can.silentPrefill && loaded);
+    banks.custom.setEnabled(can.audioPrefill && loaded);
+    banks.custom.setDot(session.hasCustomPrefill());
+    banks.customLoadButton->setEnabled(can.audioPrefill && loaded
+                                       && session.hasCustomPrefill());
+
+    bottom.resetButton.setEnabled(can.reset && loaded);
+    bottom.volumeButton.setEnabled(can.volume);
+    bottom.timing.setBufferEnabled(can.bufferSize);
+    bottom.timing.setFrameEnabled(can.frameMetrics);
+    bottom.piano.setEnabled(can.midiNotes);
+    bottom.midiInput.setEnabled(can.midiNotes);
+}
+
+void MainRoot::setActiveBank(std::string name)
+{
+    activeBank = std::move(name);
+    banks.setActiveBank(activeBank);
+}
+
+UI::PopupMenu MainRoot::buildMidiMenu()
+{
+    auto menu = UI::PopupMenu {};
+    const auto selected = session.getSelectedMidiSource().portId;
+
+    menu.addItem("Computer Keyboard",
+                 [this]
+                 {
+                     session.selectMidiSource(-1);
+                     updateOctave();
+                 },
+                 true,
+                 selected < 0);
+
+    const auto& sources = session.getMidiSources();
+
+    if (sources.empty())
+        menu.addItem("No physical MIDI devices detected", [] {}, false);
+
+    for (const auto& source: sources)
+    {
+        const auto portId = source.portId;
+        menu.addItem(source.name,
+                     [this, portId]
+                     {
+                         releaseQwertyNotes();
+                         session.selectMidiSource(portId);
+                         updateOctave();
+                     },
+                     true,
+                     portId == selected);
+    }
+
+    return menu;
+}
+
+void MainRoot::releaseQwertyNotes()
+{
+    qwerty.releaseAll([this](int note) { session.noteOff(note); });
+}
+
+void MainRoot::updateOctave()
+{
+    const auto live = qwertyIsLive();
+
+    bottom.setOctave(live ? std::optional<std::string> {qwerty.getOctaveLabel()}
+                          : std::nullopt,
+                     qwerty.canOctaveDown(),
+                     qwerty.canOctaveUp());
+    bottom.piano.setQwertyBase(live ? std::optional<int> {qwerty.getBaseNote()}
+                                    : std::nullopt);
+}
+
+bool MainRoot::keyDown(const UI::KeyEvent& event)
+{
+    if (!qwertyIsLive() || prompts.isTyping())
+        return false;
+
+    const auto& modifiers = event.modifiers;
+
+    if (modifiers.command || modifiers.control || modifiers.alt)
+        return false;
+
+    if (event.isRepeat)
+        return QwertyKeyboard::semitoneForKey(event.keyCode).has_value();
+
+    if (QwertyKeyboard::isOctaveDown(event.keyCode))
+    {
+        bottom.octaveDown.onClick();
+        return true;
+    }
+
+    if (QwertyKeyboard::isOctaveUp(event.keyCode))
+    {
+        bottom.octaveUp.onClick();
+        return true;
+    }
+
+    if (const auto note = qwerty.press(event.keyCode))
+    {
+        session.noteOn(*note);
+        return true;
+    }
+
+    return false;
+}
+
+bool MainRoot::keyUp(const UI::KeyEvent& event)
+{
+    if (const auto note = qwerty.release(event.keyCode))
+    {
+        session.noteOff(*note);
+        return true;
+    }
+
+    return false;
+}
+
+void MainRoot::focusLost()
+{
+    releaseQwertyNotes();
 }
 
 void MainRoot::refresh()
 {
-    applyPlayButtonState();
+    clock = secondsNow();
 
-    setLabelText(status, statusText());
-    setLabelText(footer, footerText());
-    setLabelText(errorLine, session.getLastError());
-}
+    const auto capabilities = session.getCapabilities();
+    applyCapabilities(capabilities);
+    prompts.refresh();
 
-void MainRoot::applyPlayButtonState()
-{
-    const auto available = session.hasModel();
+    // Transport.
+    bottom.setPlaying(session.isPlaying());
+    bottom.setPlayEnabled(session.hasModel());
+    prompts.setPlaying(session.isPlaying());
 
-    if (available != playIsAvailable)
-    {
-        playIsAvailable = available;
-        playButton.setAccentColour(availabilityAccent(available));
-    }
+    // Meters and timing.
+    const auto levels = session.readLevels();
+    bottom.meter.setLevels(levels.peakLeft, levels.peakRight);
+    bottom.meter.advance();
 
-    const auto canLoad = session.hasBackend() && session.getState() != ModelState::Loading;
-
-    if (canLoad != loadIsAvailable)
-    {
-        loadIsAvailable = canLoad;
-        loadButton.setAccentColour(availabilityAccent(canLoad));
-    }
-
-    const auto playing = session.isPlaying();
-
-    if (playing != playShowsStop)
-    {
-        playShowsStop = playing;
-        playButton.setText(playing ? "Stop" : "Play");
-    }
-
-    playButton.setToggleState(playing);
-}
-
-// The line a glance at the window is for: what the model is doing, and once it
-// plays, whether the device runs at the rate the model renders.
-std::string MainRoot::statusText() const
-{
-    if (!session.hasBackend())
-        return session.getEngineName();
-
-    if (session.getState() != ModelState::Ready)
-        return session.getStateMessage();
-
-    const auto stream = session.getStreamStatus();
-    const auto prompt = promptStateText(session.getPromptState());
-
-    if (!stream.running)
-        return session.getEngineName() + "   ready   " + prompt + "   stopped";
-
-    if (!stream.rateMatches)
-        return "RATE MISMATCH: device runs at " + std::to_string(stream.sampleRate)
-               + " Hz, the model renders " + std::to_string(MRT::engineSampleRate)
-               + " Hz - set the output to 48 kHz";
-
-    return std::to_string(stream.sampleRate) + " Hz   "
-           + std::to_string(stream.outputChannels) + " ch   block "
-           + std::to_string(stream.blockSize) + "   " + prompt + "   playing";
-}
-
-std::string MainRoot::footerText() const
-{
-    const auto stream = session.getStreamStatus();
     const auto metrics = session.getMetrics();
+    bottom.timing.update(metrics.frameMilliseconds,
+                         metrics.underruns,
+                         session.isPlaying(),
+                         clock);
 
-    return formatted("frame %.1f ms", metrics.frameMilliseconds) + "   buffer "
-           + std::to_string(metrics.bufferedSamples) + " / "
-           + std::to_string(metrics.bufferCapacity) + "   "
-           + std::to_string(stream.blocks) + " blocks   "
-           + std::to_string(stream.underruns) + " underruns";
+    // Notes from every source.
+    bottom.piano.refreshHeld();
+    bottom.midiInput.setLed(session.getHeldNotes().any());
+    bottom.midiInput.setLabel(session.getSelectedMidiSource().name);
+    updateOctave();
+
+    // What a bank restore left: a load elsewhere clears the outline.
+    if (!session.hasModel() && !activeBank.empty())
+        setActiveBank({});
+
+    const auto& status = session.getStatusText();
+
+    if (status != lastSessionStatus)
+    {
+        lastSessionStatus = status;
+        message = status;
+    }
+
+    if (const auto text = statusLine(); text != shownStatus)
+    {
+        shownStatus = text;
+        repaint();
+    }
+}
+
+// A status line under the controls: what the worker is doing, or the last
+// thing that went wrong. Upstream has none; its native shell logs.
+std::string MainRoot::statusLine() const
+{
+    auto text = message;
+
+    if (session.getState() == ModelState::Failed)
+        text = session.getStateMessage();
+    else if (session.getState() == ModelState::Loading)
+        text = "Loading " + session.getEngineName() + " model\xE2\x80\xA6";
+    else if (!session.hasBackend())
+        text = "This build has no model backend";
+    else if (session.getState() == ModelState::Unloaded && text.empty())
+        text = "Choose a model to start";
+
+    // The model renders 48 kHz and nothing resamples it.
+    if (const auto stream = session.getStreamStatus(); stream.running && !stream.rateMatches)
+        text = "The output device runs at " + std::to_string(stream.sampleRate)
+               + " Hz: set it to 48 kHz in Audio MIDI Setup";
+
+    return text;
 }
 
 void MainRoot::paint(UI::Graphics& g)
 {
-    g.fillAll(UI::defaultTheme().get(UI::ThemeKeys::background));
+    g.fillAll(Style::background);
+
+    const auto& text = shownStatus;
+
+    if (text.empty())
+        return;
+
+    const auto area = UI::Rect {promptPanelWidth + columnPadding,
+                                getHeight() - bottomBarHeight - columnPadding + 2.f,
+                                getWidth() - promptPanelWidth - columnPadding * 2.f,
+                                16.f};
+    g.setFont(Style::font(11.f, 500, 0.3f));
+    g.setColour(session.getState() == ModelState::Failed ? Style::warning
+                                                         : UI::Color::white(0.45f));
+    g.drawText(text, area, UI::Justification::Right);
 }
 
 void MainRoot::resized()
 {
-    auto area = getLocalBounds().inset(padding);
+    auto area = getLocalBounds();
 
-    auto header = area.removeFromTop(22.f);
-    title.setBounds(header.removeFromLeft(header.w * 0.3f));
-    status.setBounds(header);
+    bottom.setBounds(area.removeFromBottom(bottomBarHeight));
+    prompts.setBounds(area.removeFromLeft(promptPanelWidth));
 
-    area.removeFromTop(12.f);
+    auto column = area.inset(columnPadding);
+    global.setBounds(column.removeFromTop(globalHeight));
+    column.removeFromTop(columnGap - legendSpace);
 
-    auto modelRow = area.removeFromTop(rowHeight);
-    modelCaption.setBounds(modelRow.removeFromLeft(captionWidth));
-    modelField.setBounds(modelRow);
+    notes.setBounds(column.removeFromLeft(noteControlsWidth));
+    column.removeFromLeft(lowerRowGap);
+    banks.setBounds(column);
 
-    area.removeFromTop(rowGap);
-
-    auto resourcesRow = area.removeFromTop(rowHeight);
-    resourcesCaption.setBounds(resourcesRow.removeFromLeft(captionWidth));
-    loadButton.setBounds(resourcesRow.removeFromRight(72.f));
-    resourcesRow.removeFromRight(8.f);
-    resourcesField.setBounds(resourcesRow);
-
-    area.removeFromTop(rowGap * 2.f);
-
-    auto promptRow = area.removeFromTop(rowHeight);
-    promptCaption.setBounds(promptRow.removeFromLeft(captionWidth));
-    promptButton.setBounds(promptRow.removeFromRight(72.f));
-    promptRow.removeFromRight(8.f);
-    promptField.setBounds(promptRow);
-
-    for (auto* row: {&temperature, &topK, &guidance})
-    {
-        area.removeFromTop(rowGap);
-
-        auto line = area.removeFromTop(rowHeight);
-        row->caption.setBounds(line.removeFromLeft(captionWidth));
-        row->value.setBounds(line.removeFromRight(valueWidth));
-        line.removeFromRight(8.f);
-        row->slider.setBounds(line);
-    }
-
-    area.removeFromTop(rowGap * 2.f);
-    playButton.setBounds(area.removeFromTop(rowHeight + 8.f).removeFromLeft(120.f));
-
-    errorLine.setBounds(area.removeFromBottom(lineHeight * 3.f));
-    footer.setBounds(area.removeFromBottom(lineHeight));
+    volumePopup.setBounds(getLocalBounds());
+    tooltips.setBounds(getLocalBounds());
 }
+
+// ---- MainPanel ----------------------------------------------------------------------
 
 MainPanel::MainPanel(Session& session)
     : root(session)
 {
-    setFontPointSize(13.f);
-    setBackgroundColour(UI::defaultTheme().get(UI::ThemeKeys::background));
+    setTheme(Style::makeTheme());
+    setFont(Style::font(13.f, 400));
+    setBackgroundColour(Style::background);
     setRootComponent(root);
 }
 } // namespace MagnetaPlayer

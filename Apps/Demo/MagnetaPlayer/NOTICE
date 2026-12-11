@@ -1,0 +1,24 @@
+MagnetaPlayer
+
+The window is a native port of the MRT2 app in Magenta RealTime
+(https://github.com/magenta/magenta-realtime, examples/mrt2 and
+examples/common), Copyright Google LLC, licensed under the Apache License,
+Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0). Ported from it:
+
+- the layout, colours, sizes and behaviour of its React UI (App.tsx,
+  PromptRow, PromptInput, PromptSurface, GlobalControls, NoteControls,
+  MemoryBanks, Knob, MagentaSlider, MagentaToggle, MagentaDropdown,
+  TimingIndicator, AudioMeter, PianoKeyboard and their stylesheets);
+- the prompt suggestions in Model/PromptDeck.cpp;
+- the surface's inverse-distance weighting in Model/SurfaceWeights.cpp;
+- the computer-keyboard note map in Model/QwertyKeyboard.cpp;
+- the tooltip and info texts.
+
+The changes: rewritten in C++ against eacp's component tier and the
+MagnetaRT engine API instead of React and a WebView bridge.
+
+The icons in UI/Icons.cpp are path data from Google's Material Icons,
+Copyright Google LLC, licensed under the Apache License, Version 2.0.
+
+Upstream's Google Sans font is not openly licensed and is not included; the
+window uses the system UI font.

@@ -19,3 +19,8 @@ set(MAGNETA_GPU_TEST_MAIN "${CMAKE_CURRENT_LIST_DIR}/Support/GpuTestMain.cpp")
 add_subdirectory(Core)
 add_subdirectory(Engine)
 add_subdirectory(EDSL)
+
+# MagnetaPlayer's window-free logic, where the app is built.
+if (TARGET magneta-player-model)
+    add_subdirectory(Player)
+endif ()

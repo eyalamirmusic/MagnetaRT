@@ -51,7 +51,30 @@ separately (see [Weights](#weights)) and follow their terms.
     - start-up: three primed frames, the first being the codec's lookahead
       silence;
     - the frame drop: magentart's 4096-sample ring has no room for the third
-      primed frame, so that frame is dropped.
+      primed frame, so that frame is dropped;
+    - volume / mute smoothing, the fade in after a reset, and the MIDI gate.
+  - The rest of the engine surface, each checked against magentart's
+    `MLXEngine` in `EDSLCodecTests` (greedy, so tokens must match exactly):
+    - up to six weighted prompts, text or 16 kHz audio, blended and
+      re-quantised as magentart does, with live re-weighting from cached
+      embeddings and a state per slot (`EDSL/Engine/Prompts/blendMatchesMagentart`:
+      identical style tokens for three weighted texts, three re-weightings and
+      a text + audio mix);
+    - MIDI notes and their conditioning: note / drum CFG, unmask width, solo,
+      drumless, onset mode (`EDSL/Engine/Notes/matchMagentart`: 30 of 30
+      frames identical in two modes, with presses, releases and a press and
+      release inside one frame);
+    - context: reset, reset to factory, seed rotation, snapshots (the LM's KV
+      rings and noise generator, about 8 MB, plus 16 frames of codes that
+      rebuild the decoder's streaming state exactly; it reaches back 14), and
+      silent prefill, teacher-forced like `prefill_state_from_tokens`
+      (`EDSL/Engine/Prefill/matchesMagentart`: 25 of 25 frames identical after
+      a silent and a recorded-music prefill);
+    - not done: audio prefill. It needs the SpectroStream encoder, whose
+      weights are only inside the `.mlxfn` graph; a GPU-DSL port is of the
+      order of the decoder's (about 3000 lines), plus an exporter.
+  - Sampled output (temperature > 0) is not bit-comparable: the EDSL engine
+    draws its Gumbel noise on the host, magentart through MLX's generator.
   - Speed (`MagnetaRender`, 20 s, Mac Studio). One GPU decode is about 2.6 ms
     and one LM step about 2.2–2.5 ms back to back. Paced at 40 ms, a frame
     takes 11–15 ms mean (max 15–25 ms), because the GPU clocks down between
@@ -125,8 +148,9 @@ audio prefill, and frame metrics. The defaults and ranges are the MRT2 app's
 (temperature 1.1, top-k 50, CFG 1.6 / 2.4 / 4.0 on 0–5).
 `getCapabilities()` says what a backend actually does, so a UI can grey out
 the rest: the Magenta backend does all of it (the prefills need
-`spectrostream_encoder.mlxfn`, from `mrt models init`); the EDSL backend so
-far does sampling and the three CFG scales, with one text prompt at a time.
+`spectrostream_encoder.mlxfn`, from `mrt models init`); the EDSL backend does
+all of it but audio prefill, which needs a SpectroStream encoder it does not
+have.
 `Player::readLevels()` gives L/R peak and RMS for a meter.
 
 ## Building

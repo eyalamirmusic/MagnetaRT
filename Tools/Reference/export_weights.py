@@ -226,6 +226,87 @@ def collect_codec(sampler):
   return c.t
 
 
+ENCODER_LEVELS = 12  # RVQ levels the encoder file carries: the ones mrt2 uses
+
+
+def encoder_modules(ss):
+  """The encoder's convolutions by their export names, in network order.
+
+  spectrostream_encoder_config (modeling.py:508-714) with channel_splits=2 and
+  channel_recombo_block=-2: base_conv_first and encoder_0..5 inside
+  BatchedParallelChannels (weights shared by the two groups), then encoder_6,
+  bottleneck and output_convs on the concatenated channels. Every residual
+  unit's body is [Elu, conv2d_3x3] then [Elu, conv2d_KxK_a]; its shortcut an
+  AveragePooling2D when strided, then a conv1x1 when the channels change.
+  """
+  def by_name(layers):
+    return {getattr(l.config, 'name', None): l for l in layers}
+
+  enc = ss.encoder.layers
+  inner = by_name(enc[0].child_layer.layers)
+  outer = by_name(enc)
+  convs = {'base_conv': _inner(inner['base_conv_first'].layers[0])}
+  units = [(f'encoder_{k}', inner.get(f'encoder_{k}') or outer.get(f'encoder_{k}'))
+           for k in range(7)]
+  units.append(('bottleneck', outer['bottleneck']))
+  for name, unit in units:
+    body = unit.layers
+    convs[f'{name}.conv'] = _inner(body[0].layers[1])
+    convs[f'{name}.conv_a'] = _inner(body[1].layers[1])
+    for l in unit.shortcut_layer.layers:
+      if type(l).__name__ == 'Serial':  # conv1x1 wrapper
+        convs[f'{name}.shortcut'] = _inner(l.layers[0])
+  out = outer['output_convs']
+  convs['output.conv1x1_last'] = _inner(out.layers[0].layers[0])
+  sc = [l for l in out.shortcut_layer.layers if type(l).__name__ == 'Serial']
+  convs['output.conv1x1_b1'] = _inner(sc[0].layers[0])
+  convs['output.conv1x1_b2'] = _inner(sc[1].layers[0])
+  for name, conv in convs.items():
+    assert type(conv).__name__ == 'Conv2D', (name, type(conv).__name__)
+  return convs
+
+
+def collect_encoder(ss):
+  c = Collector()
+  for name, conv in encoder_modules(ss).items():
+    c.add(f'codec.encoder.{name}.weight', conv.kernel)  # [out, kT, kF, in]
+    c.add(f'codec.encoder.{name}.bias', conv.bias)
+  c.add('codec.encoder.rvq.codebooks', ss.quantizer.embedding[:ENCODER_LEVELS])
+  return c.t
+
+
+def encoder_metadata():
+  return {
+      'format': 'spectrostream-encoder-edsl-weights',
+      'version': '1',
+      'source': f'{C.HF_REPO}@{C.HF_REVISION} resources/spectrostream/encoder.safetensors '
+                '(encoder) and checkpoints/mrt2_small.safetensors (RVQ codebooks), via '
+                'magenta_rt v3.0.0 mlx spectrostream/load_weights.py',
+      'conv_layout': '[out, kT, kF, in] (MLX conv2d OHWI; T=time, F=frequency)',
+      'config': json.dumps({
+          'stft_frame': 960, 'stft_hop': 480, 'fft': 960, 'bins': 480, 'window': 'hann periodic',
+          'time_padding': 'stft reverse_causal, convs semicausal',
+          'groups': 2, 'base_conv': [32, 7, 7],
+          'ratios': [[1, 2], [1, 2], [1, 3], [1, 2], [1, 2], [2, 2], [2, 1]],
+          'channels': [64, 64, 128, 128, 128, 256, 256],
+          'features': 256, 'rvq_levels': ENCODER_LEVELS, 'codebook_size': 1024,
+      }),
+  }
+
+
+def export_encoder(checkpoint, out_dir):
+  ss = C.build_spectrostream(checkpoint=Path(checkpoint))
+  tensors = collect_encoder(ss)
+  enc_bytes = sum(v.nbytes for v in C.named_arrays(ss.encoder).values())
+  out_bytes = sum(v.nbytes for k, v in tensors.items() if '.rvq.' not in k)
+  print(f'  encoder arrays: {enc_bytes:,} B, exported: {out_bytes:,} B')
+  if enc_bytes != out_bytes:
+    raise RuntimeError('exported tensors do not cover the encoder exactly')
+  path = Path(out_dir) / C.EDSL_ENCODER.name
+  pads = save_aligned_safetensors(path, tensors, encoder_metadata())
+  print(f'wrote {path} ({len(tensors)} tensors, {pads} padding)')
+
+
 def _check_complete(sampler, lm, codec, quantized):
   """Every array captured by the graph must be represented exactly once."""
   model_bytes = sum(v.nbytes for v in C.named_arrays(sampler).values())
@@ -352,9 +433,18 @@ def main():
   ap.add_argument('--checkpoint', default=str(C.CHECKPOINT))
   ap.add_argument('--out-dir', default=str(C.EDSL_DIR))
   ap.add_argument('--no-q8', action='store_true')
+  ap.add_argument('--no-encoder', action='store_true',
+                  help='Skip spectrostream_encoder.safetensors (audio prefill).')
+  ap.add_argument('--only-encoder', action='store_true',
+                  help='Write only spectrostream_encoder.safetensors.')
   args = ap.parse_args()
   out = Path(args.out_dir)
   out.mkdir(parents=True, exist_ok=True)
+
+  if not args.no_encoder:
+    export_encoder(args.checkpoint, out)
+  if args.only_encoder:
+    return
 
   sampler, _ = C.build_sampler(quantize_bits=None, checkpoint=Path(args.checkpoint))
   lm = collect_lm(sampler, quantized=False)

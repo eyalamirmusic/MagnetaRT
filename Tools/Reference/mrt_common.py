@@ -29,6 +29,17 @@ MLXFN_STATE = V3 / 'models' / 'mrt2_small' / 'mrt2_small_state.safetensors'
 EDSL_DIR = V3 / 'edsl'
 REFERENCE_DIR = EDSL_DIR / 'reference'
 
+# The SpectroStream encoder: its weights (a JAX-layout checkpoint of their own,
+# not part of mrt2_small.safetensors) and the layer-mode graph magentart's
+# prefill_state runs, both as `mrt models init` puts them.
+SPECTROSTREAM_DIR = V3 / 'resources' / 'spectrostream'
+ENCODER_CHECKPOINT = SPECTROSTREAM_DIR / 'encoder.safetensors'
+ENCODER_MLXFN = SPECTROSTREAM_DIR / 'spectrostream_encoder.mlxfn'
+EDSL_ENCODER = EDSL_DIR / 'spectrostream_encoder.safetensors'
+
+HF_REPO = 'google/magenta-realtime-2'
+HF_REVISION = 'mrt2-2.1.0'
+
 MODEL_NAME = 'mrt2_small'
 # The exported mlxfn feeds conditioning tokens as raw + NUM_RESERVED_TOKENS + 1.
 TOKEN_OFFSET = 7
@@ -58,6 +69,42 @@ def build_sampler(quantize_bits: int | None = 8, group_size: int = 64,
   if contiguous:
     make_arrays_contiguous(sampler)
   return sampler, exp
+
+
+def ensure_resource(local: Path, repo_path: str) -> Path:
+  """`local` if it exists, else downloads `repo_path` from the HF repo there."""
+  local = Path(local)
+  if local.exists():
+    return local
+  import shutil
+  from huggingface_hub import hf_hub_download
+  print(f'downloading {HF_REPO}@{HF_REVISION}/{repo_path} ...')
+  fetched = hf_hub_download(HF_REPO, repo_path, revision=HF_REVISION)
+  local.parent.mkdir(parents=True, exist_ok=True)
+  shutil.copyfile(fetched, local)
+  return local
+
+
+def build_spectrostream(checkpoint: Path = CHECKPOINT,
+                        encoder_checkpoint: Path = ENCODER_CHECKPOINT):
+  """SpectroStream with its encoder, as `mrt mlx export-spectrostream` builds it.
+
+  The quantizer and decoder come from the mrt2_small checkpoint, the encoder
+  from resources/spectrostream/encoder.safetensors (downloaded if missing).
+  Encodes all 64 RVQ levels, like the shipped spectrostream_encoder.mlxfn.
+  """
+  from magenta_rt.mlx import spectrostream
+  from magenta_rt.mlx.export import make_arrays_contiguous
+  from magenta_rt.mlx.spectrostream.load_weights import load_spectrostream_weights
+
+  encoder_checkpoint = ensure_resource(encoder_checkpoint,
+                                       'resources/spectrostream/encoder.safetensors')
+  cfg = spectrostream.stft_spectrostream_40ms_generic_48khz_stereo_config(
+      rvq_truncation_level=None, use_unique_codes=False)
+  ss = spectrostream.SpectroStream(cfg)
+  load_spectrostream_weights(ss, str(checkpoint), encoder_path=str(encoder_checkpoint))
+  make_arrays_contiguous(ss)
+  return ss
 
 
 def input_spec(exp):

@@ -23,14 +23,19 @@ Data lives under `$MAGENTA_HOME` (default `~/Documents/Magenta`):
 |---|---|
 | `magenta-rt-v3/checkpoints/mrt2_small.safetensors` | HF checkpoint `google/magenta-realtime-2`, revision `mrt2-2.1.0`; downloaded automatically on first use |
 | `magenta-rt-v3/mrt2_small.mlxfn`, `mrt2_small_state.safetensors` | shipped graph, used for the parity check only |
+| `magenta-rt-v3/resources/spectrostream/encoder.safetensors` | the SpectroStream encoder's own checkpoint (JAX layout; not in `mrt2_small.safetensors`), same HF repo and revision; downloaded on first use |
+| `magenta-rt-v3/resources/spectrostream/spectrostream_encoder.mlxfn` | the encoder graph magentart's audio prefill runs (`mrt models init`), used for the parity check only |
 | `magenta-rt-v3/edsl/` | outputs of these scripts |
 
 ## Usage
 
 ```sh
 .venv/bin/python export_weights.py     # edsl/mrt2_small_weights.safetensors (+ _q8)
+                                       # and edsl/spectrostream_encoder.safetensors
+.venv/bin/python export_weights.py --only-encoder
 .venv/bin/python make_reference.py     # edsl/reference/*.safetensors + parity.json
 .venv/bin/python make_reference.py --source-semantics   # edsl/reference_source_semantics/
+.venv/bin/python make_encoder_reference.py   # edsl/reference/encoder_reference.safetensors
 ```
 
 Each run takes about a minute on the GPU.
@@ -225,9 +230,64 @@ Not quantized:
 - per_dim_scale and sinks
 - the codec
 
+## Encoder weight file (`spectrostream_encoder.safetensors`)
+
+The SpectroStream encoder audio prefill needs, f32, 256-byte aligned like the
+others. Conv weights are `[out, kT, kF, in]` with a `.bias` of `[out]`, all under
+`codec.encoder.`:
+
+| Name | Shape | Notes |
+|---|---|---|
+| `base_conv` | [32, 7, 7, 2] | per group: group c is audio channel c's (re, im) |
+| `encoder_{k}.conv` | [C, 3, 3, C] | k = 0..6, C = 32 64 64 128 128 128 512 |
+| `encoder_{k}.conv_a` | [C', kT, kF, C] | kernel max(3, 2s) for strides (1,2) (1,2) (1,3) (1,2) (1,2) (2,2) (2,1); C' = 64 64 128 128 128 256 256 |
+| `encoder_{0,2,5,6}.shortcut` | [C', 1, 1, C] | after the average pool |
+| `bottleneck.conv`, `bottleneck.conv_a` | [256, 3, 3, 256] | identity shortcut |
+| `output.conv1x1_last` | [256, 1, 1, 1280] | |
+| `output.conv1x1_b1`, `output.conv1x1_b2` | [1280, 1, 1, 1280], [256, 1, 1, 1280] | |
+| `rvq.codebooks` | [12, 1024, 256] | the first 12 levels of `codec.rvq.codebooks` |
+
+Computation (`make_encoder_reference.py`'s `spec_encode`, which the C++ port follows):
+
+```
+STFT: frame t = samples [480t, 480t + 960) (zeros past the end), periodic Hann,
+      rfft 960, Nyquist dropped -> [2 groups, T, 480, (re, im)]
+x = base_conv(x)
+unit(x) = conv_a(elu(conv(elu(x)))) + shortcut(x),
+          shortcut = conv1x1(avgpool_s(x)) (either part only where present)
+encoder_0..5 per group (shared weights), then the groups' channels concatenated,
+encoder_6, bottleneck, flatten frequency-major (5 x 256),
+emb = conv1x1_last(x) + b2(elu(b1(elu(x))))
+RVQ per level: argmin_j (|r|^2 - 2 r.E_j) + |E_j|^2, r -= E_code
+```
+
+Every conv is 'semicausal' in time (kernel k at stride s reads k - s frames
+before its first output's) and SpectroStream-padded in frequency
+(`pad = max(k - s, 0)`, split `(pad // 2, pad - pad // 2)`).
+
 ## Reference files (`edsl/reference/`)
 
-`mx.load()` or any safetensors reader works. All runs use:
+### `encoder_reference.safetensors`
+
+A 12 s clip (300 frames of a sampled q8 run, T = 1.3, top_k = 40, played level
+`int16 / 32768`) encoded by the spec above. The spec, sequence_layers'
+`waveform_to_codes_layer.layer()` (on the clip and on the clip padded to 28 s)
+and the shipped `spectrostream_encoder.mlxfn` give identical codes for all 300
+frames; the metadata's `report` has the numbers.
+
+| Name | Shape | What |
+|---|---|---|
+| `audio` | [576000, 2] | the clip |
+| `tap.stft` | [2, 64, 480, 2] | the first 64 STFT frames, per group |
+| `tap.base_conv`, `tap.encoder_{0..4}` | [2, 64, F, C] | |
+| `tap.encoder_5` | [2, 32, 5, 256] | |
+| `tap.encoder_6`, `tap.bottleneck` | [1, 16, 5, 256] | |
+| `embedding` | [300, 256] | |
+| `codes` | [300, 12] | the spec's |
+| `codes_mlxfn` | [300, 12] | the shipped graph's |
+
+The other files below come from `make_reference.py`. `mx.load()` or any
+safetensors reader works. All its runs use:
 
 - MusicCoCa tokens `[679, 132, 480, 389, 160, 1010, 254, 533, 156, 85, 874, 981]`
 - CFG scales (3, 1, 1)
